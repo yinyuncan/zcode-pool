@@ -51,26 +51,63 @@ pub fn new_poll_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn init_flow(provider: &str, mid: &str) -> Result<FlowInit, String> {
-    init_flow_at(FLOW_INIT_URL, provider, mid)
+pub fn init_flow(provider: &str, mid: &str, proxy: Option<&ureq::Proxy>) -> Result<FlowInit, String> {
+    init_flow_at(FLOW_INIT_URL, provider, mid, proxy)
 }
 
-fn init_flow_at(url: &str, provider: &str, mid: &str) -> Result<FlowInit, String> {
+fn init_flow_at(url: &str, provider: &str, mid: &str, proxy: Option<&ureq::Proxy>) -> Result<FlowInit, String> {
     let poll_token = new_poll_token();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build();
-    let mut req = agent.post(url);
-    for (k, v) in quota::zai_oauth_headers_with_mid(&poll_token, Some(mid.to_string())).0 {
-        req = req.set(&k, &v);
+    let agent = web_agent_proxy(proxy);
+    // 带代理时 init 失败若是「连接层」错误就重试；业务层错误（code!=0、脏数据）直接返回。
+    // 粘性开时代理是本机转发器，Resin 新身份首连的 502 / 慢热已由转发器内部重试
+    // （最多 4 轮、120s 预算），这里只再兜 1 轮，免得两层重试相乘拖到十几分钟。
+    let attempts = if proxy.is_some() { 2 } else { 1 };
+    let mut last_err: Option<String> = None;
+    for i in 0..attempts {
+        let mut req = agent.post(url);
+        for (k, v) in quota::zai_oauth_headers_with_mid(&poll_token, Some(mid.to_string())).0 {
+            req = req.set(&k, &v);
+        }
+        match req.send_json(json!({ "provider": provider })) {
+            Ok(r) => match r.into_string() {
+                Ok(resp) => {
+                    let v: Value = serde_json::from_str(&resp).unwrap_or(Value::String(resp));
+                    if let Some(c) = v.get("code").and_then(|c| c.as_i64()) {
+                        if c == 0 {
+                            return parse_init_response(&v, url, &poll_token, provider, mid);
+                        }
+                        let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("");
+                        return Err(crate::i18n::trf("err.oauth.init_invalid_msg", &[("msg", msg)]));
+                    }
+                    // 响应不是约定的 JSON（没有 code 字段）——走脏数据处理，不再重试
+                    return parse_init_response(&v, url, &poll_token, provider, mid);
+                }
+                // 读响应体失败（连接中断等）——可重试
+                Err(e) => {
+                    last_err = Some(crate::i18n::trf("err.oauth.init", &[("e", &e.to_string())]));
+                }
+            },
+            Err(e) => {
+                last_err = Some(crate::i18n::trf("err.oauth.init", &[("e", &e.to_string())]));
+            }
+        }
+        if last_err.is_some() && i + 1 < attempts {
+            crate::flowlog::log(mid, "init-retry", &last_err.clone().unwrap());
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
     }
-    let resp = req
-        .send_json(json!({ "provider": provider }))
-        .map_err(|e| crate::i18n::trf("err.oauth.init", &[("e", &e.to_string())]))?
-        .into_string()
-        .map_err(|e| crate::i18n::trf("err.oauth.init", &[("e", &e.to_string())]))?;
-    let v: Value = serde_json::from_str(&resp).unwrap_or(Value::String(resp));
+    Err(last_err.unwrap_or_else(|| crate::i18n::tr("err.oauth.init_invalid")))
+}
+
+/// 解析 init 的业务响应（连接层成功之后才到这里）。业务错误直接返回。
+fn parse_init_response(
+    v: &Value,
+    url: &str,
+    poll_token: &str,
+    _provider: &str,
+    _mid: &str,
+) -> Result<FlowInit, String> {
+    let poll_token = poll_token.to_string();
     let invalid = || crate::i18n::tr("err.oauth.init_invalid");
     if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
         let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("");
@@ -130,8 +167,8 @@ pub enum PollOutcome {
     Ready(Value),
 }
 
-pub fn poll_flow_once(url: &str, poll_token: &str, mid: &str) -> Result<PollOutcome, String> {
-    let agent = web_agent();
+pub fn poll_flow_once(url: &str, poll_token: &str, mid: &str, proxy: Option<&ureq::Proxy>) -> Result<PollOutcome, String> {
+    let agent = web_agent_proxy(proxy);
     let mut req = agent.get(url);
     for (k, v) in quota::zai_oauth_headers_with_mid(poll_token, Some(mid.to_string())).0 {
         req = req.set(&k, &v);
@@ -307,11 +344,14 @@ pub fn parse_proxy_url(input: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{host}:{port_num}"))
 }
 
-pub fn exchange_token(provider: &str, code: &str, state: &str, mid: &str) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build();
+pub fn exchange_token(
+    provider: &str,
+    code: &str,
+    state: &str,
+    mid: &str,
+    proxy: Option<&ureq::Proxy>,
+) -> Result<Value, String> {
+    let agent = web_agent_proxy(proxy);
     let mut req = agent.post(TOKEN_URL);
     for (k, v) in quota::zai_oauth_headers_with_mid("", Some(mid.to_string())).0 {
         if k == "Authorization" {
@@ -386,7 +426,7 @@ fn backend_user_profile(u: &Value) -> Option<Value> {
     }))
 }
 
-pub fn fetch_userinfo(provider: &str, token: &str) -> Option<Value> {
+pub fn fetch_userinfo(provider: &str, token: &str, proxy: Option<&ureq::Proxy>) -> Option<Value> {
     let (url, bearer) = match provider {
         "bigmodel" => ("https://bigmodel.cn/api/biz/customer/getCustomerInfo", false),
         "zai" => ("https://chat.z.ai/api/oauth/userinfo", true),
@@ -397,7 +437,7 @@ pub fn fetch_userinfo(provider: &str, token: &str) -> Option<Value> {
     } else {
         token.to_string()
     };
-    let resp = web_agent()
+    let resp = web_agent_proxy(proxy)
         .get(url)
         .set("Authorization", &auth)
         .set("Content-Type", "application/json")
@@ -474,6 +514,23 @@ fn web_agent() -> ureq::Agent {
         .build()
 }
 
+/// 注册/登录链路专用 agent（带代理时；未开 = 直连 `web_agent`）。
+///
+/// 粘性开时代理是**本流程的本机转发器**（见 `stickypx::flow_proxy`）：Resin 的冷隧道
+/// 重试 / 冷锁都在转发器里做，这里只需把「连接阶段」的超时给到能盖住转发器的总预算
+/// （`stickypx::TUNNEL_BUDGET` 120s）—— 转发器放弃时回 502，这里立即拿到错误。
+fn web_agent_proxy(proxy: Option<&ureq::Proxy>) -> ureq::Agent {
+    match proxy {
+        // 连接阶段 130s（> 转发器 120s 预算），总超时 240s。
+        Some(p) => ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(130))
+            .timeout(Duration::from_secs(240))
+            .proxy(p.clone())
+            .build(),
+        None => web_agent(),
+    }
+}
+
 pub fn extract_access_token(provider: &str, raw: &Value) -> Option<String> {
     let pick = |v: &Value| -> Option<String> {
         ["access_token", "accessToken"]
@@ -546,8 +603,13 @@ fn keys_array(v: &Value) -> Vec<&Value> {
     }
 }
 
-pub fn resolve_biz_api_key(base: &str, auth: &str, require_secret: bool) -> Option<String> {
-    let agent = web_agent();
+pub fn resolve_biz_api_key(
+    base: &str,
+    auth: &str,
+    require_secret: bool,
+    proxy: Option<&ureq::Proxy>,
+) -> Option<String> {
+    let agent = web_agent_proxy(proxy);
     let get_json = |url: &str| -> Option<Value> {
         agent
             .get(url)
@@ -593,16 +655,22 @@ pub fn resolve_biz_api_key(base: &str, auth: &str, require_secret: bool) -> Opti
     Some(format!("{key}.{}", secret.trim()))
 }
 
-pub fn resolve_zai_business_token(zai_access_token: &str) -> Option<String> {
-    resolve_zai_business_token_at(ZAI_BUSINESS_LOGIN_URL, zai_access_token)
+pub fn resolve_zai_business_token(
+    zai_access_token: &str,
+    proxy: Option<&ureq::Proxy>,
+) -> Option<String> {
+    resolve_zai_business_token_at(ZAI_BUSINESS_LOGIN_URL, zai_access_token, proxy)
 }
 
 fn snippet(s: &str) -> String {
     s.chars().take(180).collect::<String>().replace(['\n', '\r'], " ")
 }
 
-pub fn resolve_zai_business_token_diag(zai_access_token: &str) -> (Option<String>, String) {
-    let resp = match web_agent()
+pub fn resolve_zai_business_token_diag(
+    zai_access_token: &str,
+    proxy: Option<&ureq::Proxy>,
+) -> (Option<String>, String) {
+    let resp = match web_agent_proxy(proxy)
         .post(ZAI_BUSINESS_LOGIN_URL)
         .set("Content-Type", "application/json")
         .send_json(json!({ "token": zai_access_token }))
@@ -632,8 +700,12 @@ pub fn resolve_zai_business_token_diag(zai_access_token: &str) -> (Option<String
     }
 }
 
-fn resolve_zai_business_token_at(url: &str, zai_access_token: &str) -> Option<String> {
-    let resp = web_agent()
+fn resolve_zai_business_token_at(
+    url: &str,
+    zai_access_token: &str,
+    proxy: Option<&ureq::Proxy>,
+) -> Option<String> {
+    let resp = web_agent_proxy(proxy)
         .post(url)
         .set("Content-Type", "application/json")
         .send_json(json!({ "token": zai_access_token }))
@@ -652,7 +724,12 @@ fn resolve_zai_business_token_at(url: &str, zai_access_token: &str) -> Option<St
         })
 }
 
-pub fn assemble_config(provider: &str, jwt: &str, access_token: &str) -> Value {
+pub fn assemble_config(
+    provider: &str,
+    jwt: &str,
+    access_token: &str,
+    proxy: Option<&ureq::Proxy>,
+) -> Value {
     let entry = |name: &str, key: &str, base: &str| {
         let k = key.trim();
         json!({
@@ -673,7 +750,7 @@ pub fn assemble_config(provider: &str, jwt: &str, access_token: &str) -> Value {
             let key = if access_token.trim().is_empty() {
                 None
             } else {
-                resolve_biz_api_key(BIGMODEL_BIZ_BASE, access_token.trim(), false)
+                resolve_biz_api_key(BIGMODEL_BIZ_BASE, access_token.trim(), false, proxy)
             }
             .unwrap_or_default();
             providers.insert("builtin:bigmodel".into(), entry("Bigmodel - API Key", &key, BIGMODEL_ANTHROPIC_BASE));
@@ -698,7 +775,7 @@ pub fn assemble_config(provider: &str, jwt: &str, access_token: &str) -> Value {
             let key = if access_token.trim().is_empty() {
                 None
             } else {
-                resolve_biz_api_key(ZAI_API_BASE, &format!("Bearer {}", access_token.trim()), true)
+                resolve_biz_api_key(ZAI_API_BASE, &format!("Bearer {}", access_token.trim()), true, proxy)
             }
             .unwrap_or_default();
             providers.insert(

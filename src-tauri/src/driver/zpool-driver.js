@@ -9,9 +9,19 @@
   var RETRY_BACKOFF_MS = 12000;
   var FINISH_WAIT_MS = 25000;
   var SIGNUP_URL = "https://chat.z.ai/auth?action=signup";
+  // 没记到授权入口时的兜底落点：已登录访问它会被上游 302 回授权页（带全 OAuth 参数）。
+  var AUTH_ENTRY_URL = "https://chat.z.ai/auth";
   var STORE_KEY = "zpool-driver-state";
   var SIGNUP_HYDRATE_MS = 4500;
   var SIGNUP_RELOAD_MAX = 2;
+  // 「回到授权页」最多跳 3 次：第一次 + 2 次重试。每次等 BACK_LAND_MS 看授权页到没到。
+  //
+  // 窗口要比 `navTo` 的整个重发节奏（0s / 4s / 8s，12s 报 navStuck）长出余量：
+  // 短了会在它还没发完最后一轮时就抢着再开一条 `navTo`，白丢一次机会。
+  // 经 Resin 冷隧道时首屏实测 5~13s（运行日志 nav → ready 的间隔），所以给到 20s——
+  // 以前 9s 在慢网下每次都会被误判成「没落地」而重跳。
+  var BACK_MAX_TRIES = 3;
+  var BACK_LAND_MS = 20000;
   var SIGNUP_ENTRY_RE = /^(注册|免费注册|立即注册|创建账号|Sign up|Create account|Register)$/;
   var SIGNUP_ENTRY_WAIT_MS = 9000; 
   var SIGNUP_CLICK_WAIT_MS = 6000; 
@@ -34,6 +44,8 @@
     signupAt: 0,
     linkOpened: false,
     backDone: false,
+    backTries: 0,
+    backAt: 0,
     lastSubmitAt: 0,
     lastCode: "",
     submitGateAt: 0,
@@ -68,6 +80,11 @@
         signupAt: S.signupAt,
         linkOpened: S.linkOpened,
         backDone: S.backDone,
+        backTries: S.backTries,
+        backAt: S.backAt,
+        // 先开窗后导航的流程里 CFG.return_url 为空，回授权页的目标是落地时自己记的，
+        // 跨导航要带过去
+        returnUrl: S.returnUrl,
         finishTried: S.finishTried,
         submitGateAt: S.submitGateAt,
         lastSubmitAt: S.lastSubmitAt,
@@ -105,6 +122,10 @@
     S.signupAt = Number(saved.signupAt) || 0;
     S.linkOpened = !!saved.linkOpened;
     S.backDone = !!saved.backDone;
+    S.backTries = Number(saved.backTries) || 0;
+    S.backAt = Number(saved.backAt) || 0;
+    // CFG 给了就用 CFG（老流程）；没给则沿用上一跳落地时记下的授权页地址
+    if (!CFG.return_url && typeof saved.returnUrl === "string" && saved.returnUrl) S.returnUrl = saved.returnUrl;
     S.finishTried = !!saved.finishTried;
     S.submitGateAt = Number(saved.submitGateAt) || 0;
     S.lastSubmitAt = Number(saved.lastSubmitAt) || 0;
@@ -367,6 +388,25 @@
     return "other";
   }
 
+  /// 这一页能不能当「回到授权页」的目标：记下它的地址，注册做完跳回来续接授权。
+  ///
+  /// - `zai-authorize`：真正的授权页本体；
+  /// - `bigmodel-login`：bigmodel 的授权页按 host 归到它；
+  /// - `zai-auth` **带 OAuth 参数**（`response_type` / `client_id`）：未登录时上游把
+  ///   授权页 302 到这个带全参数的登录页，登录后它会自己续接回授权——实测这是
+  ///   z.ai 唯一会落到的入口。不带参数的 `/auth`、`?action=signup` 都是普通登录/注册页，
+  ///   跳回去只会再登录一遍，不算。
+  function isAuthorizeEntry(page, url) {
+    if (page === "zai-authorize" || page === "bigmodel-login") return true;
+    if (page !== "zai-auth") return false;
+    try {
+      var q = new URLSearchParams(String(url).split("?")[1] || "");
+      return q.has("response_type") || q.has("client_id");
+    } catch (e) {
+      return false;
+    }
+  }
+
   function emailInput() {
     var ins = allInputs();
     return ins.filter(function (e) { return e.type === "email"; })[0]
@@ -445,7 +485,10 @@
     };
   }
 
+  var onAuthorizeOverride = null;
+
   function onAuthorizePage() {
+    if (onAuthorizeOverride) return !!onAuthorizeOverride();
     var body = bodyText();
     if (/请输入验证码|请输入手机号|输入您的电子邮箱|输入您的密码|创建账号|Enter your email|Create account/i.test(body)) {
       return false;
@@ -785,19 +828,78 @@
     await backToAuthorize();
   }
 
+  /// 「回到授权页」的**第一发**。落地判定和重试都在 `tick()` 里 ——
+  /// 因为 `navTo` 会把页面**跳走**，这个函数的 JS 上下文跟着一起没，
+  /// 所以在它里面 `while` 等是等不到的。
+  ///
+  /// 以前的问题是 `S.backDone = true` 设在跳转**之前**，而 `navTo` 那个重试只是
+  /// 把同一个 URL 再发一遍、从不检查落点。于是授权页要是没渲染出来（上游慢、
+  /// 或者注册完成页把跳转吞了），`tick()` 走到 `if (S.backDone)` 就只是发现
+  /// 「不在授权页」然后干等 —— 界面停在那儿，既不成也不败。
+  ///
+  /// 现在 `backDone` 表示「**已经确认落在授权页**」，只在 `onAuthorizePage()`
+  /// 为真时置位；`backTries` 记跳到第几次，由 `checkBackLanding()` 在每次
+  /// tick 里推进（`sessionStorage` 跨同 tab 的导航活着，所以计数能带过去）。
   async function backToAuthorize() {
-    if (S.backDone) return;
-    S.backDone = true;
-    saveState();
+    if (S.backDone || S.backTries > 0) return;
+    // 没记到授权入口：兜底跳 /auth。已登录时上游会把它 302 回授权页、顺手把 OAuth
+    // 参数补全，tick 下一轮就按 isAuthorizeEntry 记下来。以前这里是报 noReturnUrl
+    // 然后 S.stopped 硬停——窗口挂到 5 分钟超时，这一号白做。
     if (!S.returnUrl) {
-      warn("noReturnUrl");
-      S.stopped = true;
-      return;
+      log("noReturnUrlFallback");
+      S.returnUrl = AUTH_ENTRY_URL;
     }
+    S.backTries = 1;
+    S.backAt = Date.now();
+    saveState();
     phase("back-to-authorize");
-    note("backToAuthorize");
+    note("backToAuthorize", "1");
+    log("backTry", "1");
     await sleep(300);
     navTo(S.returnUrl);
+  }
+
+  /// 每轮 tick 检查：上一发跳到授权页了没有。没到就重跳，到上限就报失败。
+  ///
+  /// 返回 true 表示「back 这一摊归我管了」，`tick()` 不用再往下走。
+  function checkBackLanding() {
+    if (!S.backDone && S.backTries <= 0) return false;
+
+    // 已经落地 → 剩下的交给 tick 里的 stageAssist（它会点「继续 / 同意」）。
+    if (S.backDone) return true;
+
+    // 还在等第一发的落地窗口。`navTo` 之后页面会换，`backAt` 是新页面的起点。
+    if (onAuthorizePage()) {
+      S.backDone = true;
+      saveState();
+      ok("backLanded", String(S.backTries));
+      phase("confirm-authorize");
+      clearNote();
+      return true;
+    }
+    if (Date.now() - S.backAt < BACK_LAND_MS) return true;
+
+    // 这一发没落地。
+    if (S.backTries >= BACK_MAX_TRIES) {
+      // 三条都发：`phase` 让状态灯变红，`log` 走通的分支把话说清楚
+      //（`regEvent` 的 switch 只认 ready/page/phase/note/ask/log/closed，
+      //  `error` 分支是这次一并补的），`fail` 给「整体失败」留个信号。
+      phase("back-failed");
+      note("backFailed", String(S.backTries));
+      log("backFail", String(S.backTries));
+      fail("backToAuthorize", String(S.backTries));
+      S.stopped = true;
+      return true;
+    }
+
+    warn("backNotLanded", String(S.backTries));
+    S.backTries += 1;
+    S.backAt = Date.now();
+    saveState();
+    note("backToAuthorize", String(S.backTries));
+    log("backTry", String(S.backTries));
+    navTo(S.returnUrl);
+    return true;
   }
 
   async function confirmAuthorize(timeout) {
@@ -856,6 +958,10 @@
 
     if (!pageReady || S.stopped) return;
 
+    // 本机页（加载页 / 错误页：data: 或本机转发器的 127.0.0.1）不是 Z.ai 页面：
+    // driver 不介入、也不上报，免得 reg 面板收到一堆 "page other"。
+    if (location.protocol === "data:" || location.hostname === "127.0.0.1" || location.hostname === "localhost") return;
+
     if (!S.diagSent) {
       S.diagSent = true;
       var bl = -1;
@@ -883,14 +989,29 @@
       send({ kind: "page", page: page, url: location.href });
     }
 
+    // 先开窗后导航的流程里 CFG.return_url 为空：落地时把「回到授权页」的目标记下来。
+    //
+    // 实测上游把未登录的 /api/oauth/authorize 一律 302 到带全 OAuth 参数的
+    // /auth?response_type=code&client_id=…（两份运行日志里 zai-authorize 一次都没出现过）。
+    // 这个带参数的登录页就是登录后的授权续接入口，所以它也得记——以前只认
+    // zai-authorize，returnUrl 永远是空，注册做完就报「缺少授权页地址」硬停。
+    // bigmodel 的授权页按 host 归 bigmodel-login。
+    if (!S.returnUrl && isAuthorizeEntry(page, String(location.href))) {
+      S.returnUrl = String(location.href);
+      saveState();
+    }
+
     if (page === "zcode-bridge") {
       S.stopped = true;
       clearNote();
       return;
     }
 
-    if (S.backDone) {
-      if (S.mode !== "observe" && onAuthorizePage()) await stageAssist();
+    // 「回到授权页」这一摊：落地判定、重试、报失败都在这里推进。
+    // 放在注册分支**前面** —— 已经跳过去了一次就不能再走下面的分支
+    // 把人又送回注册页。
+    if (checkBackLanding()) {
+      if (S.backDone && S.mode !== "observe" && onAuthorizePage()) await stageAssist();
       return;
     }
 
@@ -1011,6 +1132,18 @@
 
   window.__zpool = {
     state: S,
+    // 测试缝：从外面推一轮 tick / 直接发起「回到授权页」。
+    // 闭包里的 backToAuthorize 和 checkBackLanding 本来够不着，
+    // 而这两段的重试逻辑正是最容易写错、又最难在真浏览器里复现的部分。
+    _test: {
+      tick: function () { return tick(); },
+      back: function () { return backToAuthorize(); },
+      landing: function () { return checkBackLanding(); },
+      onAuthorize: function () { return onAuthorizePage(); },
+      // 让 harness 能替换授权页判定 —— 真 DOM 查询在桩里恒为 false，
+      // 换掉它才能测「第 N 跳才落地」。
+      setOnAuthorize: function (fn) { onAuthorizeOverride = fn; },
+    },
     fromHost: function (m) {
       if (!m || typeof m !== "object") return;
       if (m.t === "setMode" && m.mode) {
@@ -1019,6 +1152,8 @@
         S.auto = m.mode === "register";
         S.stopped = false;
         S.backDone = false;
+        S.backTries = 0;
+        S.backAt = 0;
         S.asked = {};
         S.submitGateAt = 0;
         S.lastSubmitAt = 0;
@@ -1053,6 +1188,8 @@
           S.finishTried = false;
           S.stopped = false;
           S.backDone = false;
+          S.backTries = 0;
+          S.backAt = 0;
           S.signupTries = 0;
           S.submitted = false;
           S.signupAt = 0;

@@ -314,6 +314,8 @@
   .acct-grid{display:grid;grid-template-columns:1fr;gap:var(--gap)}
   .acct-card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:13px 15px;box-shadow:var(--shadow)}
   .acct-card.on{border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
+  .acct-card.off{opacity:.62}
+  .acct-card.off .acct-hd b{color:var(--dim)}
   .acct-hd{display:flex;align-items:center;gap:8px;margin-bottom:8px}
   .acct-hd b{font-size:13.5px}
   .acct-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:11px;border-top:1px solid var(--line2);padding-top:10px}
@@ -476,7 +478,9 @@ const ICON_PATHS = {
   close: '<path d="M6.2 6.2 17.8 17.8M17.8 6.2 6.2 17.8"/>',
   chevronL: '<path d="m14.8 5.2-7 6.8 7 6.8"/>',
   chevronR: '<path d="m9.2 5.2 7 6.8-7 6.8"/>',
-  theme: '<circle cx="12" cy="12" r="4.2"/><path d="M12 2.8v2.2M12 19v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.8 12H5M19 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>'
+  theme: '<circle cx="12" cy="12" r="4.2"/><path d="M12 2.8v2.2M12 19v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.8 12H5M19 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>',
+  lock: '<rect x="4.6" y="10.4" width="14.8" height="9.8" rx="2.2"/><path d="M8.2 10.4V7.6a3.8 3.8 0 0 1 7.6 0v2.8"/>',
+  unlock: '<rect x="4.6" y="10.4" width="14.8" height="9.8" rx="2.2"/><path d="M8.2 10.4V7.6a3.8 3.8 0 0 1 7.4-1.1"/>'
 };
 function ICON(name, size) {
   const p = ICON_PATHS[name];
@@ -984,6 +988,28 @@ function viewSettings() {
         只支持 <span class="mono">http://</span> 和 <span class="mono">socks5://</span>，不支持带账号密码。
       </div>
 
+      <div class="kv"><span class="k">粘性代理</span>
+        <div class="copy" style="max-width:280px"><input id="surl" class="mono" value="${esc((s.sticky || {}).url || "")}"
+          placeholder="基址如 socks5://ddns.example.com:2260（不带账号密码）"
+          style="background:none;border:0;color:var(--fg);width:100%;outline:none;font:12px/1.4 ui-monospace,monospace"></div>
+        <span class="grow"></span>
+        <button class="mini ${s.sticky ? "danger" : "pri"}" data-set="sticky" data-v="${s.sticky ? "0" : "1"}">${s.sticky ? "关" : "开"}</button>
+      </div>
+      <div class="kv"><span class="k">&nbsp;</span>
+        <div class="copy" style="max-width:280px"><input id="spass" class="mono" value="" type="password"
+          placeholder="${esc((s.sticky || {}).url ? "已保存（改则填新的）" : "全局密码（Resin 密码，所有号共用一个）")}"
+          style="background:none;border:0;color:var(--fg);width:100%;outline:none;font:12px/1.4 ui-monospace,monospace"></div>
+        <div class="copy" style="max-width:120px"><input id="splat" class="mono" value="${esc((s.sticky || {}).platform || "zpool")}"
+          placeholder="平台名"
+          style="background:none;border:0;color:var(--fg);width:100%;outline:none;font:12px/1.4 ui-monospace,monospace"></div>
+        <button class="mini" data-set="stickysave">${ICON("check", 14)}保存</button>
+      </div>
+      <div style="color:var(--dim2);font-size:11.5px;margin:-2px 0 6px 84px">
+        Resin 粘性会话：每个 ZCode 号按 <span class="mono">${esc((s.sticky || {}).platform || "zpool")}.</span>号 各粘一个出口 IP。
+        开了就<b style="color:var(--fg);font-weight:500">取代上面那个全局出站代理</b>（模型请求 / 额度 / 探测 / 领取 / 登录注册窗口全走粘性），
+        没开的号池流量仍按直连走。
+      </div>
+
       <div class="kv"><span class="k">监听地址</span>
         <div class="seg">${["127.0.0.1", "0.0.0.0"].map((b) =>
           '<button class="' + ((s.bind || "127.0.0.1") === b ? "on" : "") + '" data-bind="' + b + '">' +
@@ -1265,15 +1291,17 @@ function acctStatusKeys(a) {
   const empty = known ? (!!q.is_empty || (q.remaining != null && q.remaining <= 0)) : false;
   const frozen = !!ch.frozen;
   const usedup = frozen && String(ch.frozen).indexOf("用尽") >= 0;
+  const off = !!a.disabled;
   return ["all", a.is_active ? "active" : "", known && !empty ? "has" : "",
-    known && empty ? "none" : "", frozen ? "frozen" : "", usedup ? "used" : ""]
-    .filter(Boolean).join(" ");
+    known && empty ? "none" : "", frozen ? "frozen" : "", usedup ? "used" : "",
+    off ? "off" : ""].filter(Boolean).join(" ");
 }
 function accountCard(a) {
   const body = accountBodyHtml(a);
-  return '<div class="acct-card' + (a.is_active ? " on" : "") + '" data-name="' + esc(String(a.name || "").toLowerCase()) +
+  return '<div class="acct-card' + (a.is_active ? " on" : "") + (a.disabled ? " off" : "") + '" data-name="' + esc(String(a.name || "").toLowerCase()) +
       '" data-st="' + esc(acctStatusKeys(a)) + '">' +
     '<div class="acct-hd"><b>' + esc(a.name) + "</b>" + (a.is_active ? '<span class="tag ok">当前</span>' : "") +
+      (a.disabled ? '<span class="tag bad" title="反代不会再选它 —— 到「禁用 / 启用」按钮手动放开">已禁用</span>' : "") +
       '<span class="grow"></span><span style="color:var(--dim2);font-size:11px">' + esc(idLabel(a)) + "</span></div>" +
     '<div data-p="acard-body" data-id="' + esc(a.id) + '">' + body + "</div>" +
     '<div class="acct-acts">' +
@@ -1288,6 +1316,11 @@ function accountCard(a) {
         : '<button class="mini" data-act-upd="' + esc(a.id) + '" disabled title="客户端现在登的不是这个号 —— 强行同步会用别的号的凭据覆盖掉它，所以禁用">' +
             ICON("download", 14) + "用当前登录刷新</button>") +
       '<button class="mini" data-act-rn="' + esc(a.id) + '">' + ICON("pen", 14) + "重命名</button>" +
+      (a.disabled
+        ? '<button class="mini" data-act-off="' + esc(a.id) + '" data-off="0" title="放开，让反代重新把它排进候选">' +
+            ICON("unlock", 14) + "启用</button>"
+        : '<button class="mini" data-act-off="' + esc(a.id) + '" data-off="1" title="反代不再选它 —— 反代连着几发 3012 也会自动置成这个状态">' +
+            ICON("lock", 14) + "禁用</button>") +
       '<button class="mini danger" data-act-del="' + esc(a.id) + '">' + ICON("trash", 14) + "删除</button>" +
     "</div></div>";
 }
@@ -1549,7 +1582,7 @@ function viewAcct() {
     <div class="acct-filter">
       <span style="color:var(--dim2);font-size:11.5px">筛选</span>
       <select id="acctfilter" class="sel" style="min-width:122px">
-        ${[["all", "全部"], ["active", "当前登录"], ["has", "有额度"], ["none", "无额度"], ["frozen", "已冻结"], ["used", "已用尽"]]
+        ${[["all", "全部"], ["active", "当前登录"], ["has", "有额度"], ["none", "无额度"], ["frozen", "已冻结"], ["used", "已用尽"], ["off", "已禁用"]]
           .map(([v, l]) => '<option value="' + v + '"' + (acctFilter === v ? " selected" : "") + ">" + l + "</option>").join("")}
       </select>
       <input id="acctsearch" class="sel" placeholder="按名字搜索…" value="${esc(acctSearch)}"
@@ -1910,6 +1943,24 @@ function wireAcct() {
   };
   for (const b of document.querySelectorAll("[data-act-upd]")) b.onclick = async () => {
     try { await api("/proxy/account/update-live", { id: b.dataset.actUpd }); await loadAccounts(); } catch (e) { alert(String(e.message || e)); }
+  };
+  // 禁用 / 启用。`disabled` 落在账号文件上，反代据此跳过它；启用是**唯一**的
+  // 恢复途径 —— 反代自动禁的号不会自己回来（park 那 90 秒只是「这一发先别碰」）。
+  for (const b of document.querySelectorAll("[data-act-off]")) b.onclick = async () => {
+    const id = b.dataset.actOff;
+    const off = b.dataset.off === "1";
+    if (off) {
+      const nm = ((ACC && ACC.accounts) || []).find((a) => a.id === id);
+      if (!confirm("禁用 " + ((nm && nm.name) || id) + "？\n\n反代不再把它排进候选，直到你手动启用。")) return;
+    }
+    b.disabled = true;
+    try {
+      const d = await api("/proxy/account/disable", { id, disabled: off, reason: "控制台手动" });
+      // 路由回的是改完的那个账号，不是 status —— 渠道页的 `S` 从 /proxy/status 来。
+      if (d && d.status) S = d.status;
+      await loadAccounts();
+    } catch (e) { alert(String(e.message || e)); }
+    b.disabled = false;
   };
   for (const b of document.querySelectorAll("[data-act-quota]")) b.onclick = () => loadQuota(b.dataset.actQuota);
   for (const b of document.querySelectorAll("[data-act-claim]")) b.onclick = () => accDetail("claim", b.dataset.actClaim);
@@ -2405,6 +2456,16 @@ function render() {
       else if (k === "refresh-quota") { b.disabled = true; b.textContent = "刷新中…"; post("/proxy/refresh-quota", {}); }
       else if (k === "keyadd") { b.disabled = true; b.textContent = "…"; post("/proxy/key-add", { key: (($("keyin") || {}).value || "").trim() }); }
       else if (k === "rproxy") { b.disabled = true; b.textContent = "…"; post("/proxy/proxy-url", { url: (($("rproxy") || {}).value || "").trim() }); }
+      else if (k === "sticky" || k === "stickysave") {
+        b.disabled = true; b.textContent = "…";
+        const st = s.sticky || {};
+        const url = (($("surl") || {}).value || "").trim();
+        const p = (($("spass") || {}).value || "").trim();
+        const plat = (($("splat") || {}).value || st.platform || "zpool").trim();
+        // 开关按钮：data-v=1 表示现在关、点了要开
+        const on = k === "sticky" ? b.dataset.v === "1" : true;
+        post("/proxy/sticky-proxy", { on, url, password: p, platform: plat });
+      }
     };
   }
   for (const b of document.querySelectorAll("[data-probe]")) {

@@ -135,7 +135,12 @@ pub fn run(args: &[String]) -> (String, i32) {
         },
         "quota" => {
             let res = match flag(rest, "--id") {
-                Some(id) => account_quota(&paths, &id),
+                Some(id) => {
+                    // 粘性开时按号粘一个出口 IP，跟应用里的查询走同一条路
+                    let s = crate::store::load_settings(&paths);
+                    let px = crate::stickypx::url_for(&s, &id);
+                    account_quota_sticky(&paths, &id, px.as_deref())
+                }
                 None => live_quota(&paths),
             };
             match res {
@@ -153,7 +158,8 @@ pub fn run(args: &[String]) -> (String, i32) {
             let mut items = vec![];
             for acc in accounts.iter().filter(|a| only.as_deref().map_or(true, |id| id == a.id)) {
                 let res = account_mid(&paths, &acc.id).and_then(|mid| {
-                    crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid))
+                    let sticky = crate::claim::sticky_agent(&paths, &acc.id);
+                    crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid), sticky.as_ref())
                 });
                 match res {
                     Ok(plans) => {

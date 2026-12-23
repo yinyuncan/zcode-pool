@@ -19,7 +19,32 @@ fn no_window(prog: &str) -> std::process::Command {
 pub const QUOTA_LIMIT_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 pub const SUBSCRIPTION_URL: &str = "https://open.bigmodel.cn/api/biz/subscription/list";
 pub const BILLING_BALANCE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance";
-pub const CLIENT_APP_VERSION: &str = "3.14.4";
+
+/// 兜底客户端版本，也是 **billing / OAuth 这类接口**用的版本。
+///
+/// 只看本机安装的 ZCode 时装不到（Linux / 客户端装在非标准路径）时，用这个值。
+/// **必须跟着官方客户端升** —— 自称一个旧版本本身就是风控信号。
+/// 本仓库写 3.14.4 时官方已经 4.2.0，等于每个从 macOS/Linux 跑出去的请求都带着
+/// 「我是老版客户端」的标签。
+pub const CLIENT_APP_VERSION: &str = "4.2.0";
+
+/// **模型请求**（反代转发到 `zcode-plan/anthropic/v1/messages`）自称的版本。
+///
+/// 2026-12-18 实测（13 个号 × 2 个版本，同一 body、同一 device-mid）：
+///
+/// | 版本              | 结果                                                          |
+/// | ----------------- | ------------------------------------------------------------- |
+/// | 3.14.4 … 4.0.0   | 200，但**每个号都只回 64 字节空信封** `{"code":0,"msg":"","logid":…}` |
+/// | 4.2.0             | 多数号回真 Message；个别号回 405 / 3012                        |
+///
+/// 所以 **≤4.0.0 是被上游静默丢弃的那一侧**：HTTP 200、没有 `x-zcode-served-by`、
+/// 没有 Anthropic 事件，SDK 那边就成了「body is JSON but not a Message」。
+/// 之前「模型路由门槛在 4.1.0、跟随本机 4.2.0 会一路 3012」的结论是被两个**本身已坏的号**
+/// （byxjsy / ddoggr）带偏的 —— 它们在 3.18.2 下也只回空信封，坏的是号不是版本。
+///
+/// 模型请求因此跟随本机客户端版本（`zcode_app_version()`）；这里只当**装不到客户端时**
+/// 的兜底，别再拿它当门槛用。
+pub const RELAY_CLIENT_VERSION: &str = "4.2.0";
 
 pub(crate) fn client_platform() -> String {
     let os = crate::zcrypto::node_platform_for(std::env::consts::OS);
@@ -155,8 +180,65 @@ fn version_from_exe(_path: &str) -> Option<String> {
     None
 }
 
+/// 从 macOS 的 ZCode.app 里读版本。
+///
+/// `version_from_exe()` 只认 Windows 的 PE 版本资源，所以 macOS 上原来只能拿硬编码的
+/// `CLIENT_APP_VERSION` —— 客户端升到 4.2.0 了它还在自称 3.14.4。这里补上：
+/// 读 `Contents/Info.plist` 的 `CFBundleShortVersionString`。
+#[cfg(target_os = "macos")]
+fn version_from_app_bundle() -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/Applications/ZCode.app"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(std::path::PathBuf::from(home).join("Applications"));
+    }
+    // 用户自己配的路径也看一眼（macOS 上可能是 .app 根目录，也可能指向 Contents）
+    if let Some(p) = crate::store::configured_zcode_path(&crate::store::Paths::detect()) {
+        roots.push(std::path::PathBuf::from(p));
+    }
+    for root in roots {
+        let plist = if root.extension().and_then(|s| s.to_str()) == Some("app") {
+            root.join("Contents").join("Info.plist")
+        } else {
+            root.join("ZCode.app").join("Contents").join("Info.plist")
+        };
+        let Ok(txt) = std::fs::read_to_string(&plist) else {
+            continue;
+        };
+        // Info.plist 是 XML；只取这一对 key/string，不做完整 plist 解析
+        let mut it = txt.lines().map(str::trim);
+        while let Some(l) = it.next() {
+            if l == "<key>CFBundleShortVersionString</key>" {
+                if let Some(v) = it.next() {
+                    if let Some(inner) = v
+                        .strip_prefix("<string>")
+                        .and_then(|s| s.strip_suffix("</string>"))
+                    {
+                        let v = normalize_version(inner.trim());
+                        if !v.trim().is_empty() {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn version_from_app_bundle() -> Option<String> {
+    None
+}
+
 /// 优先从**当前配置的 ZCode 安装**里读版本 —— 跟着客户端升级自动走。
 fn version_from_install() -> Option<String> {
+    // macOS：app bundle 的 Info.plist（Windows 走下面的 exe 版本资源）
+    if let Some(v) = version_from_app_bundle() {
+        return Some(v);
+    }
     let paths = crate::store::Paths::detect();
     let (exe, ok) = crate::store::effective_zcode_path(&paths);
     if !ok {
@@ -414,21 +496,32 @@ pub fn candidate_tokens(creds: &Value, config: Option<&Value>, secret: &str) -> 
     tokens
 }
 
-fn http_get_json(url: &str, token: &str, retry_429: bool) -> Result<Value, String> {
-    http_get_json_mid(url, token, retry_429, None)
-}
-
-fn http_get_json_mid(
+/// 可选走一个代理 URL（粘性代理：`scheme://user:pw@host:port`，
+/// 身份在 userinfo 里，每个账号一个，出口 IP 就按号粘住）。解析失败按直连并记一笔。
+fn http_get_json_proxy(
     url: &str,
     token: &str,
     retry_429: bool,
     mid: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<Value, String> {
     let retry_delays = [500u64, 1500, 4000];
-    let agent = ureq::AgentBuilder::new()
+    let mut ab = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build();
+        .timeout(Duration::from_secs(20));
+    if let Some(u) = proxy_url {
+        match ureq::Proxy::new(u) {
+            Ok(px) => {
+                // 走粘性代理时 Resin 冷隧道 15~70s，连接/总超时放大，否则每次都超时报网络失败
+                ab = ab
+                    .timeout_connect(Duration::from_secs(90))
+                    .timeout(Duration::from_secs(240))
+                    .proxy(px);
+            }
+            Err(e) => crate::flowlog::log("relay", "sticky-proxy-bad", &format!("{u}：{e} —— 这发按直连走")),
+        }
+    }
+    let agent = ab.build();
     let headers = if url.contains("zcode.z.ai") {
         zai_billing_headers_with_mid(token, mid.map(str::to_string).or_else(device_mid))
     } else {
@@ -530,44 +623,10 @@ fn query_with_token_via(token: &str, fetch: &FetchFn) -> Result<QuotaOverview, S
     Err(best_err.unwrap_or_else(|| crate::i18n::tr("err.quota.fail")))
 }
 
-fn query_with_token(token: &str) -> Result<QuotaOverview, String> {
-    query_with_token_via(token, &|url, tok| http_get_json(url, tok, true))
-}
-
 fn business_ok(v: &Value) -> bool {
     let code = v.get("code").and_then(|c| c.as_i64());
     let success = v.get("success").and_then(|s| s.as_bool());
     (code.is_none() || code == Some(200) || code == Some(0)) && success != Some(false)
-}
-
-pub fn query_quota(tokens: &[String]) -> Result<QuotaOverview, String> {
-    if tokens.is_empty() {
-        return Err(crate::i18n::tr("err.quota.no_token"));
-    }
-    let mut last_err: Option<String> = None;
-    let mut first_business: Option<String> = None;
-    let mut auth_fail = 0usize;
-    for t in tokens {
-        match query_with_token(t) {
-            Ok(ov) => return Ok(ov),
-            Err(e) => {
-                if e.contains("401") {
-                    auth_fail += 1;
-                } else if first_business.is_none() {
-                    first_business = Some(e.clone());
-                }
-                last_err = Some(e);
-            }
-        }
-    }
-    if auth_fail > 0 && auth_fail == tokens.len() {
-        sleep(Duration::from_millis(1500));
-        if let Ok(ov) = query_with_token(&tokens[0]) {
-            return Ok(ov);
-        }
-        return Err(crate::i18n::tr("err.token.expired"));
-    }
-    Err(first_business.or(last_err).unwrap_or_else(|| crate::i18n::tr("err.quota.fail")))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -794,40 +853,49 @@ fn merge_parts(parts: Vec<QuotaOverview>) -> QuotaOverview {
     }
 }
 
-fn query_channels(channels: &[Channel]) -> Result<QuotaOverview, String> {
-    query_channels_via(channels, &|url, tok| http_get_json(url, tok, true))
-}
-
-pub fn quota_for_live(home: &Path, creds: &Value, config: Option<&Value>) -> Result<QuotaOverview, String> {
-    let secret = zcrypto::default_secret(home);
-    let channels = pick_channels(creds, config, &secret);
-    if !channels.is_empty() {
-        if let Ok(ov) = query_channels(&channels) {
-            return Ok(ov);
-        }
-    }
-    let tokens = candidate_tokens(creds, config, &secret);
-    query_quota(&tokens)
-}
-
-pub fn quota_for_snapshot_mid(
+/// 可选走粘性代理 URL。
+pub fn quota_for_live_proxy(
     home: &Path,
     creds: &Value,
     config: Option<&Value>,
-    mid: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<QuotaOverview, String> {
     let secret = zcrypto::default_secret(home);
     let channels = pick_channels(creds, config, &secret);
     if !channels.is_empty() {
-        if let Ok(ov) = query_channels_via(&channels, &|u, t| http_get_json_mid(u, t, true, mid)) {
+        if let Ok(ov) = query_channels_via(&channels, &|u, t| http_get_json_proxy(u, t, true, None, proxy_url)) {
             return Ok(ov);
         }
     }
     let tokens = candidate_tokens(creds, config, &secret);
-    query_quota_mid(&tokens, mid)
+    query_quota_mid_proxy(&tokens, None, proxy_url)
 }
 
-pub fn query_quota_mid(tokens: &[String], mid: Option<&str>) -> Result<QuotaOverview, String> {
+/// 同 `quota_for_snapshot_mid_proxy`，可选走粘性代理 URL（每个账号一个出口 IP）。
+pub fn quota_for_snapshot_mid_proxy(
+    home: &Path,
+    creds: &Value,
+    config: Option<&Value>,
+    mid: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<QuotaOverview, String> {
+    let secret = zcrypto::default_secret(home);
+    let channels = pick_channels(creds, config, &secret);
+    if !channels.is_empty() {
+        if let Ok(ov) = query_channels_via(&channels, &|u, t| http_get_json_proxy(u, t, true, mid, proxy_url)) {
+            return Ok(ov);
+        }
+    }
+    let tokens = candidate_tokens(creds, config, &secret);
+    query_quota_mid_proxy(&tokens, mid, proxy_url)
+}
+
+/// 同 `query_quota_mid_proxy`，可选走粘性代理 URL。
+pub fn query_quota_mid_proxy(
+    tokens: &[String],
+    mid: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<QuotaOverview, String> {
     if tokens.is_empty() {
         return Err(crate::i18n::tr("err.quota.no_token"));
     }
@@ -835,7 +903,7 @@ pub fn query_quota_mid(tokens: &[String], mid: Option<&str>) -> Result<QuotaOver
     let mut first_business: Option<String> = None;
     let mut auth_fail = 0usize;
     for t in tokens {
-        match query_with_token_via(t, &|u, tk| http_get_json_mid(u, tk, true, mid)) {
+        match query_with_token_via(t, &|u, tk| http_get_json_proxy(u, tk, true, mid, proxy_url)) {
             Ok(ov) => return Ok(ov),
             Err(e) => {
                 if e.contains("401") {
@@ -849,7 +917,7 @@ pub fn query_quota_mid(tokens: &[String], mid: Option<&str>) -> Result<QuotaOver
     }
     if auth_fail > 0 && auth_fail == tokens.len() {
         sleep(Duration::from_millis(1500));
-        if let Ok(ov) = query_with_token_via(&tokens[0], &|u, tk| http_get_json_mid(u, tk, true, mid)) {
+        if let Ok(ov) = query_with_token_via(&tokens[0], &|u, tk| http_get_json_proxy(u, tk, true, mid, proxy_url)) {
             return Ok(ov);
         }
         return Err(crate::i18n::tr("err.token.expired"));

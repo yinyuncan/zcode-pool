@@ -42,6 +42,13 @@ export function setRegSkip(fn) {
   onSkip = fn;
 }
 
+/// 驱动报错 / 登录窗被关时的钩子：批量模式靠它把「这一号没走完」接住，
+/// 去做自动重试或记失败（见 mbox.js 的 mboxOnFailed）。返回 true = 批量已接住。
+let onFail = null;
+export function setRegFail(fn) {
+  onFail = fn;
+}
+
 function tr(group, key, params) {
   const k = `${group}.${key}`;
   return has(k) ? t(k, params) : `${key}`;
@@ -106,7 +113,9 @@ export function regEvent(ev) {
       break;
     case "phase":
       S.phase = ev.phase;
-      if (ev.phase === "unsupported") S.failed = true;
+      // 这两个 phase 是驱动主动报的「走不动了」，状态灯要跟着变红，
+      // 不能停在「进行中」。
+      if (ev.phase === "unsupported" || ev.phase === "back-failed") S.failed = true;
       break;
     case "note":
       S.note = !ev.code || ev.code === "clear" ? "" : tr("reg.note", ev.code, { a: ev.a });
@@ -125,10 +134,21 @@ export function regEvent(ev) {
       if (ev.code === "submitted") S.submittedAt = Date.now();
       pushLog(ev.level || "info", ev.code, ev.a, ev.b);
       break;
+    // 驱动的 fail() 发的是 kind:"error"。以前没有这个分支，整条被 default 吞掉 ——
+    // navStuck / backToAuthorize 报的失败在界面上一个字都看不见。
+    case "error":
+      S.failed = true;
+      // 注意是 "error" 不是 "err" —— `.drw-line.error` 才是红的那条。
+      pushLog("error", ev.code || "driverError", ev.a, ev.b);
+      if (onFail) onFail({ kind: "error", code: ev.code || "driverError", note: ev.a || "" });
+      break;
     case "closed":
       S.closed = true;
       S.note = "";
       pushLog("warn", "windowClosed");
+      // 窗口没了 = 这号流程到此为止。批量模式下要接住推进（重试 / 记失败），
+      // 否则 b.current 一直占着，整批卡死。非批量（手动登录）没有钩子，不受影响。
+      if (onFail) onFail({ kind: "closed", code: "windowClosed", note: "" });
       break;
     default:
       return;

@@ -3,11 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { esc, toast, openConfirmModal, openAddAccountModal, installDelegation } from "./ui.js";
 import { ic } from "./icons.js";
 import { init, t, has, lang, localeTag, stripErr } from "./i18n.js";
-import { regActive, regStart, regClose, regEvent, setRegSkip } from "./reg.js";
+import { regActive, regStart, regClose, regEvent, setRegSkip, setRegFail } from "./reg.js";
 import {
   setMboxRerender, mboxLoad, mboxPage, mboxFilter, mboxToggle, mboxImport,
   mboxRemove, mboxDelete, mboxSelection, mboxVerify, mboxStop, mboxOnOauthDone, mboxRunning, mboxCurrent, mboxStats,
   mboxSelectAll, mboxSelectNone, mboxToggleRow, mboxExport, mboxRetryFailed, mboxDismissResult, mboxUpdateLine, mboxReauth,
+  mboxResetSel, mboxResetOne, mboxOnFailed,
   mboxSkipCurrent,
 } from "./mbox.js";
 
@@ -208,6 +209,7 @@ const actions = {
     });
   },
   async mboxRetryFailed() { await mboxRetryFailed(); },
+  async mboxResetSel() { await mboxResetSel(); },
   async mboxDismissResult() { mboxDismissResult(); },
   async mboxSelectAll(on) { mboxSelectAll(on); },
   async mboxSelectNone() { mboxSelectNone(); },
@@ -483,6 +485,37 @@ const actions = {
       await invoke("set_auth_proxy", { on: state.auth_proxy_on, url: input.value.trim() });
       await refresh(); render();
       toast(t("s.proxySaved"), "ok", state.auth_proxy_on ? t("s.proxySavedOn") : t("s.proxySavedOff"));
+    } catch (e) { toast(stripErr(e), "err"); }
+  },
+  async toggleStickyProxy() {
+    // 纯开关：只翻转 on，字段留原样（后端保存时缺字段会沿用旧值）
+    try {
+      await invoke("set_sticky_proxy", {
+        on: !state.sticky_proxy_on,
+        url: state.sticky_proxy_url || "",
+        proxyPass: null,
+        platform: null,
+      });
+      await refresh(); render();
+      toast(state.sticky_proxy_on ? t("s.stickyOffToast") : t("s.stickyOnToast"), "ok");
+    } catch (e) { toast(stripErr(e), "err"); }
+  },
+  async saveSticky() {
+    const v = (el) => { const i = document.querySelector(el); return i ? i.value : ""; };
+    const url = v(".sticky-proxy").trim();
+    const plat = v(".sticky-plat").trim() || "zpool";
+    const pass = v(".sticky-pass").trim();
+    try {
+      // 密码留空 = 沿用已保存的（后端处理）；开关本来就是开、或填了基址就顺手打开
+      const on = state.sticky_proxy_on || url !== "";
+      await invoke("set_sticky_proxy", {
+        on,
+        url,
+        proxyPass: pass ? pass : null,
+        platform: plat,
+      });
+      await refresh(); render();
+      toast(t("s.stickySaved"), "ok", on && !state.sticky_proxy_on ? t("s.stickyOnDetail") : undefined);
     } catch (e) { toast(stripErr(e), "err"); }
   },
   acctQuota(id) {
@@ -1243,6 +1276,25 @@ function settingsView(s) {
         </div>
       </div>
       <div class="grp">
+        <div class="gh">${t("s.stickyLabel")}</div>
+        <div class="gb">
+          ${row(!!s.sticky_proxy_on, "actions.toggleStickyProxy()", t("s.stickyToggle"), t("s.stickyToggleDesc"))}
+          <div class="line">
+            <input class="inp mono sticky-proxy" type="text" value="${esc(s.sticky_proxy_url || "")}"
+              placeholder="${t("s.stickyUrlPh")}" keydown="onStickyKey(event)" style="flex:2">
+            <input class="inp mono sticky-plat" type="text" value="${esc(s.sticky_proxy_platform || "zpool")}"
+              placeholder="${t("s.stickyPlatPh")}" keydown="onStickyKey(event)" style="flex:0 0 90px">
+          </div>
+          <div class="line" style="margin-top:6px">
+            <input class="inp mono sticky-pass" type="text" value="" placeholder="${t("s.stickyPassPh")}"
+              keydown="onStickyKey(event)" style="flex:2">
+            <button class="btn g" click="actions.saveSticky()">
+              ${s.sticky_proxy_on ? t("s.stickySaveOn") : t("common.save")}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="grp">
         <div class="gh">${t("s.pathLabel")}</div>
         <div class="gb">
           <div class="line">
@@ -1419,6 +1471,7 @@ function render() {
 window.actions = actions;
 window.onPathKey = (e) => { if (e.key === "Enter") actions.savePath(); };
 window.onProxyKey = (e) => { if (e.key === "Enter") actions.saveProxy(); };
+window.onStickyKey = (e) => { if (e.key === "Enter") actions.saveSticky(); };
 window.onRenameKey = (e, id) => {
   if (e.key === "Enter") actions.doRename(id);
   if (e.key === "Escape") actions.cancelRename();
@@ -1426,6 +1479,17 @@ window.onRenameKey = (e, id) => {
 installDelegation();
 setMboxRerender(() => { if (!uiLocked()) render(); });
 setRegSkip(() => mboxSkipCurrent());
+// 驱动报错 / 登录窗被关：批量模式下接住这一号（自动重试或记失败），不然整批卡死。
+setRegFail((f) => {
+  if (!mboxRunning()) return;
+  const note =
+    f.kind === "closed"
+      ? t("mb.batch.windowClosed")
+      : has(`reg.log.${f.code}`)
+        ? t(`reg.log.${f.code}`, { a: f.note })
+        : `${f.code}${f.note ? `: ${f.note}` : ""}`;
+  mboxOnFailed(mboxCurrent(), note);
+});
 
 document.addEventListener("change", (e) => {
   const el = e.target;
@@ -1440,6 +1504,8 @@ document.addEventListener("click", (e) => {
   if (!e.target || !e.target.closest) return;
   const del = e.target.closest(".mb-del");
   if (del) { e.preventDefault(); mboxRemove(del.dataset.del).then(() => render()); return; }
+  const reset = e.target.closest(".mb-reset");
+  if (reset) { e.preventDefault(); mboxResetOne(reset.dataset.reset); return; }
   const edit = e.target.closest(".mb-edit");
   if (edit) { e.preventDefault(); mboxUpdateLine(edit.dataset.edit); return; }
   const reauth = e.target.closest(".mb-reauth");

@@ -15,9 +15,14 @@ const M = {
   list: [],
   filter: "all",
   sel: new Set(),
-  batch: { running: false, queue: [], total: 0, done: 0, current: "", results: [] },
+  batch: { running: false, queue: [], total: 0, done: 0, current: "", results: [], retry: new Map(), retrying: "" },
   lastRun: null,
 };
+
+/// 网络不稳时每个号最多自动重试几次（含首次在内最多 1 + MAX_RETRY 轮）。
+const MAX_RETRY = 2;
+/// 重试前的退避：第 n 次等 3s * n，给上游 / 粘性隧道一点喘息。
+const RETRY_BASE_MS = 3000;
 
 export function mboxRunning() {
   return M.batch.running;
@@ -59,7 +64,13 @@ export function mboxPage() {
   const progress = b.running
     ? `<div class="prog">
          <div class="prog-bar"><i style="width:${b.total ? Math.round((b.done / b.total) * 100) : 0}%"></i></div>
-         <div class="prog-txt">${esc(t("mb.batch.progress", { done: b.done, total: b.total }))}${b.current ? ` · ${esc(b.current)}` : ""}</div>
+         <div class="prog-txt">${esc(t("mb.batch.progress", { done: b.done, total: b.total }))}${
+           b.current
+             ? ` · ${esc(b.current)}`
+             : b.retrying
+               ? ` · ${esc(b.retrying)}（${esc(t("mb.batch.retryNote", { n: b.retry.get(b.retrying) || 0 }))}）`
+               : ""
+         }</div>
        </div>`
     : "";
   const rows = filtered();
@@ -74,6 +85,7 @@ export function mboxPage() {
         ${badge(a)}
         <span class="when">${esc(a.verified_at || "")}</span>
         ${a.status === "invalid" ? `<button class="btn sm mb-reauth" data-reauth="${esc(a.email)}">${esc(t("mb.reauth"))}</button>` : ""}
+        ${a.status !== "new" ? `<button class="iconbtn mb-reset" data-reset="${esc(a.email)}" title="${esc(t("mb.resetOne"))}" ${b.running ? "disabled" : ""}>${ic("refresh", 14)}</button>` : ""}
         <button class="iconbtn mb-edit" data-edit="${esc(a.email)}" title="${esc(t("mb.update"))}" ${b.running ? "disabled" : ""}>${ic("pen", 14)}</button>
         <button class="iconbtn mb-del" data-del="${esc(a.email)}" title="${esc(t("mb.remove"))}" ${b.running ? "disabled" : ""}>${ic("x", 14)}</button>
       </div>`
@@ -110,6 +122,7 @@ export function mboxPage() {
       <button class="btn" click="actions.mboxExport()" ${M.list.length && !b.running ? "" : "disabled"}>${ic("export", 14)} ${t("mb.export")}</button>
       <button class="btn" click="actions.mboxVerify()" ${!M.sel.size || b.running ? "disabled" : ""}>${ic("play", 14)} ${t("mb.verify")}${M.sel.size ? ` (${M.sel.size})` : ""}</button>
       <button class="btn" click="actions.mboxStop()" ${b.running ? "" : "disabled"}>${ic("power", 14)} ${t("mb.stop")}</button>
+      <button class="btn" click="actions.mboxResetSel()" ${!M.sel.size || b.running ? "disabled" : ""} title="${esc(t("mb.resetHint"))}">${ic("refresh", 14)} ${t("mb.reset")}</button>
       <span class="spacer"></span>
       <button class="btn d" click="actions.mboxDelete()" ${M.sel.size && !b.running ? "" : "disabled"}>${ic("trash", 14)} ${t("mb.delete")}${M.sel.size ? ` (${M.sel.size})` : ""}</button>
     </section>
@@ -327,15 +340,28 @@ export async function mboxReauth(email) {
 
 
 export async function mboxVerify() {
-  const emails = [...M.sel].filter((e) => {
+  const picked = [...M.sel];
+  const emails = picked.filter((e) => {
     const a = M.list.find((x) => x.email === e);
     return a && a.status === "new";
   });
+  // 选了但进不了队列的（failed / invalid / verified）—— 以前直接静默丢掉，
+  // 全选了失败号就只剩一句「都已经验证过了」，看不出是该重置还是该重新授权。
   if (!emails.length) {
-    toast(t("mb.nothingToVerify"), "warn");
+    const skipped = picked
+      .map((e) => M.list.find((x) => x.email === e))
+      .filter(Boolean);
+    const nFailed = skipped.filter((a) => a.status === "failed").length;
+    const nInvalid = skipped.filter((a) => a.status === "invalid").length;
+    if (nFailed) toast(t("mb.needReset", { n: nFailed }), "warn");
+    else if (nInvalid) toast(t("mb.needReauth", { n: nInvalid }), "warn");
+    else toast(t("mb.nothingToVerify"), "warn");
     return;
   }
-  M.batch = { running: true, queue: emails.slice(), total: emails.length, done: 0, current: "", results: [] };
+  if (emails.length < picked.length) {
+    toast(t("mb.partialQueue", { ok: emails.length, skip: picked.length - emails.length }), "warn");
+  }
+  M.batch = { running: true, queue: emails.slice(), total: emails.length, done: 0, current: "", results: [], retry: new Map(), retrying: "" };
   rerender();
   runNext();
 }
@@ -352,22 +378,69 @@ async function runNext() {
     regBatchSet(email);
     await invoke("oauth_begin", { provider: "zai", mode: "register", batch: true });
   } catch (e) {
-    const msg = String(e).replace(/^[a-z_]+:/, "");
-    b.done += 1;
-    b.results.push({ email, ok: false, error: msg });
-    await invoke("pool_mark_verified", { email, ok: false, note: msg }).catch(() => {});
-    setTimeout(runNext, 400);
+    // 窗都没开起来（转发器起不来 / 参数错）：这号按失败结算，可重试
+    settle(email, false, String(e).replace(/^[a-z_]+:/, ""), { retryable: true });
   }
+}
+
+/// 一个号的最终结算：成功 / 彻底失败才记进 results；可重试且没超限就排回队首再来。
+///
+/// 以前所有失败都直接记失败进下一个——经粘性隧道时上游慢、流程 5 分钟过期是常态，
+/// 一个网络抖动就白白废掉一个号（还得手动「重试失败」）。现在网络 / 流程类的失败
+/// 自动重试 MAX_RETRY 次，用户主动「跳过」的才不重试。
+function settle(email, ok, note, { retryable = false } = {}) {
+  const b = M.batch;
+  if (!b.running || !email) return;
+  const tried = b.retry.get(email) || 0;
+  if (!ok && retryable && tried < MAX_RETRY) {
+    // 重试期间不改库（这号从头到尾没被标记过失败），只是排回队首再来一轮
+    b.retry.set(email, tried + 1);
+    b.current = "";
+    b.retrying = email;
+    regBatchSet("");
+    rerender();
+    toast(t("mb.batch.retry", { email, n: tried + 1, max: MAX_RETRY }), "warn");
+    setTimeout(() => {
+      if (!b.running) return;
+      b.retrying = "";
+      b.queue.unshift(email);
+      runNext();
+    }, RETRY_BASE_MS * (tried + 1));
+    return;
+  }
+  b.retry.delete(email);
+  b.done += 1;
+  b.results.push({ email, ok, error: note || "", retries: tried });
+  invoke("pool_mark_verified", { email, ok, note: note || null }).catch(() => {});
+  mboxLoad().then(rerender);
+  setTimeout(runNext, 900);
+}
+
+/// 窗口被关 / 驱动报错 / 流程过期：都算这一号「没走完」，交给 settle 决定重试还是记败。
+/// 返回 true 表示批量接住了这个事件。
+export function mboxOnFailed(email, note) {
+  const b = M.batch;
+  if (!b.running || !email || b.current !== email) return false;
+  b.current = "";
+  regBatchSet("");
+  invoke("reg_close_window").catch(() => {});
+  settle(email, false, note || t("mb.batch.windowClosed"), { retryable: true });
+  return true;
 }
 
 export function mboxOnOauthDone(email, ok, note) {
   const b = M.batch;
   if (!b.running || !email) return false;
-  b.done += 1;
-  b.results.push({ email, ok, error: note || "" });
-  invoke("pool_mark_verified", { email, ok, note: note || null }).catch(() => {});
-  mboxLoad().then(rerender);
-  setTimeout(runNext, 900);
+  // 不是当前在跑的号（上一轮的尾包 / 已被重试取代）：忽略
+  if (b.current && b.current !== email) return false;
+  if (b.current === email) b.current = "";
+  regBatchSet("");
+  if (ok) {
+    settle(email, true, "");
+    return true;
+  }
+  // 后端的硬失败（流程过期 / init / exchange）：网络抖动居多，可重试
+  settle(email, false, note, { retryable: true });
   return true;
 }
 
@@ -376,6 +449,7 @@ export function mboxStop() {
   if (!b.running) return;
   b.running = false;
   b.current = "";
+  b.retrying = "";
   regBatchSet("");
   invoke("reg_close_window").catch(() => {});
   toast(t("mb.batch.stopped"), "warn");
@@ -410,6 +484,36 @@ function finishBatch() {
   M.lastRun = { total: b.total, results: b.results.slice() };
   toast(t("mb.batch.done", { ok, total: b.total }), ok === b.total ? "ok" : "warn");
   rerender();
+}
+
+/// 把选中的邮箱改回「未验证」。
+///
+/// 注册失败的号停在 `failed`，而 `mboxVerify` 只挑 `new` —— 不重置就永远进不了队列，
+/// 提示「选中的邮箱都已经验证过了」。
+export async function mboxResetSel() {
+  const emails = [...M.sel];
+  if (!emails.length) return;
+  try {
+    const r = await invoke("pool_reset_many", { emails, statuses: [] });
+    await mboxLoad();
+    rerender();
+    if (r && r.reset > 0) toast(t("mb.resetDone", { n: r.reset }), "ok");
+    else toast(t("mb.resetNothing"), "warn");
+  } catch (e) {
+    toast(String(e), "err");
+  }
+}
+
+/// 单行重置 —— 列表里那个刷新小按钮。
+export async function mboxResetOne(email) {
+  if (!email) return;
+  try {
+    await invoke("pool_reset_many", { emails: [email], statuses: [] });
+    await mboxLoad();
+    rerender();
+  } catch (e) {
+    toast(String(e), "err");
+  }
 }
 
 export async function mboxRetryFailed() {

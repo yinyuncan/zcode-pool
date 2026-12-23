@@ -10,6 +10,7 @@ mod pool;
 mod prompt;
 mod quota;
 mod store;
+mod stickypx;
 mod usage;
 mod zcrypto;
 
@@ -34,6 +35,8 @@ struct PendingClaim {
     credentials: Value,
     config: Option<Value>,
     device_mid: String,
+    /// 粘性代理（按账号 UUID 拼好的）。None = 未开粘性，领取走直连。
+    sticky: Option<ureq::Proxy>,
 }
 
 static PENDING_CLAIM: Mutex<Option<PendingClaim>> = Mutex::new(None);
@@ -213,7 +216,10 @@ async fn get_live_quota() -> Result<quota::QuotaOverview, String> {
 
 #[tauri::command]
 async fn get_account_quota(id: String) -> Result<quota::QuotaOverview, String> {
-    store::account_quota(&Paths::detect(), &id)
+    let paths = Paths::detect();
+    let s = store::load_settings(&paths);
+    let u = crate::stickypx::url_for(&s, &id);
+    store::account_quota_sticky(&paths, &id, u.as_deref())
 }
 
 #[tauri::command]
@@ -221,7 +227,8 @@ async fn claim_preview(id: String) -> Result<Vec<claim::ClaimPlan>, String> {
     let paths = Paths::detect();
     let mid = store::account_mid(&paths, &id)?;
     let acc = load_account(&paths, &id)?;
-    claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid))
+    let sticky = claim::sticky_agent(&paths, &id);
+    claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid), sticky.as_ref())
 }
 
 #[derive(serde::Serialize)]
@@ -237,15 +244,16 @@ async fn claim_refresh(id: String) -> Result<ClaimRefreshResult, String> {
     let paths = Paths::detect();
     let mid = store::account_mid(&paths, &id)?;
     let acc = load_account(&paths, &id)?;
+    let sticky = claim::sticky_agent(&paths, &id);
     let (activated, activation_error) =
         match claim::telemetry_user_id(&paths.home, &acc.credentials) {
-            Some(uid) => match claim::report_activation_events(&uid, &mid) {
+            Some(uid) => match claim::report_activation_events(&uid, &mid, sticky.as_ref()) {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e)),
             },
             None => (false, None),
         };
-    let plans = claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid))?;
+    let plans = claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid), sticky.as_ref())?;
     Ok(ClaimRefreshResult { plans, activated, activation_error })
 }
 
@@ -277,7 +285,8 @@ fn claim_start_inner(
     let paths = Paths::detect();
     let mid = store::account_mid(&paths, &id)?;
     let acc = load_account(&paths, &id)?;
-    let plans = claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid.clone()))?;
+    let sticky = claim::sticky_agent(&paths, &id);
+    let plans = claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid.clone()), sticky.as_ref())?;
     let plan = plans
         .iter()
         .find(|p| p.plan_id == plan_id)
@@ -292,6 +301,7 @@ fn claim_start_inner(
         credentials: acc.credentials,
         config: acc.config,
         device_mid: mid,
+        sticky: sticky.clone(),
     });
     open_captcha_window(app, auto)?;
     Ok(json!({ "account": acc.name, "plan": display, "captcha": true }))
@@ -346,6 +356,7 @@ async fn claim_captcha_submit(
         &param,
         region.as_deref(),
         Some(pending.device_mid),
+        pending.sticky.as_ref(),
     );
     close_captcha_window(&app);
     let payload = match res {
@@ -412,6 +423,8 @@ struct PollCfg {
     token: String,
     expires_at_ms: u128,
     interval_ms: u64,
+    /// 粘性代理（flow 身份的）；None = 未开粘性，轮询走直连。
+    sticky: Option<ureq::Proxy>,
 }
 
 static PENDING_OAUTH: Mutex<Option<PendingOAuth>> = Mutex::new(None);
@@ -435,66 +448,101 @@ async fn oauth_begin(
     mode: Option<String>,
     batch: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    // 主体是同步的（init 已挪到后台任务），壳保持 async 让它仍跑在异步运行时线程上
+    oauth_begin_impl(app, provider, mode, batch)
+}
+
+/// 开一轮登录/注册流程：先开窗（加载页）→ 后台跑 init → 成功后导航到授权页。
+///
+/// 故意是同步函数：错误页「重试」会在 `on_navigation` 里再调它，async fn 递归会让
+/// rustc 算不出 future 的 auto trait（保守判成 `!Send`）。阻塞的部分（init、冷隧道）
+/// 都在它 spawn 出去的后台任务里，本体不等待。
+fn oauth_begin_impl(
+    app: AppHandle,
+    provider: String,
+    mode: Option<String>,
+    batch: Option<bool>,
+) -> Result<serde_json::Value, String> {
     if !oauth::OAUTH_PROVIDERS.iter().any(|p| p.id == provider) {
         return Err(i18n::trf("err.oauth.unknown_provider", &[("provider", &provider)]));
     }
     let assist_mode = driver::normalize_mode(mode.as_deref());
     let auto = batch.unwrap_or(false);
-    let proxy_url: Option<tauri::Url> = match load_settings(&Paths::detect()).auth_proxy() {
-        Some(p) => {
-            let norm = oauth::parse_proxy_url(p)?;
-            Some(norm.parse::<tauri::Url>().map_err(|e| i18n::trf("err.proxy.invalid", &[("e", &e.to_string())]))?)
+    // 粘性身份 = 本次 flow 的 UUID；新号落库时账号 id 也用它（见 persist_oauth_account），
+    // 于是注册窗口与账号日后所有 API 流量共用同一个 Resin 身份，从第一跳起一号一 IP。
+    // 未开粘性时回落原来的全局「登录代理」(auth_proxy)。
+    let flow = uuid::Uuid::new_v4().to_string();
+    let st_snapshot = load_settings(&Paths::detect());
+    let sticky_on = crate::stickypx::Cfg::from_settings(&st_snapshot).is_some();
+    let sticky_platform: String = st_snapshot
+        .sticky_proxy_platform
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "zpool".into());
+    let flow_prefix: String = flow.chars().take(8).collect();
+    // 粘性开：按 flow 起一个本机 CONNECT 转发器（wry 的 webview 代理参数只能带 host:port，
+    // macOS 连认证都传不了，转发器替 webview 把粘性凭据拼好去连 Resin），并预开到 init
+    // 目标的隧道。窗口就开在转发器自己的 /loading 页（见下）；流程的 Rust 请求
+    // （init / poll / exchange / 落库）也走它，一条路到 Resin。
+    let pages: crate::stickypx::PageHandler = std::sync::Arc::new(|path: &str| {
+        let (p, q) = path.split_once('?').unwrap_or((path, ""));
+        match p {
+            "/loading" => Some((login_loading_html().into_bytes(), "text/html; charset=utf-8")),
+            "/error" => {
+                let e = percent_decode(q.strip_prefix("e=").unwrap_or(q));
+                Some((login_error_html(&e).into_bytes(), "text/html; charset=utf-8"))
+            }
+            _ => None,
         }
-        None => None,
+    });
+    let relay_url: Option<String> = if sticky_on {
+        match crate::stickypx::relay_for_flow(&st_snapshot, &flow, pages, preopen_target(&provider)) {
+            Some(b) => {
+                flowlog::log(
+                    &flow,
+                    "sticky-relay",
+                    &format!("窗口与流程流量都走 {b}（粘性身份 {sticky_platform}.{flow_prefix} 粘一个出口 IP）"),
+                );
+                Some(b)
+            }
+            None => {
+                flowlog::log(&flow, "sticky-relay", "粘性已开但转发器起不来，窗口本次走直连");
+                None
+            }
+        }
+    } else {
+        None
     };
+    let rust_sticky: Option<ureq::Proxy> = if relay_url.is_some() { crate::stickypx::flow_proxy(&flow) } else { None };
+    let proxy_url: Option<tauri::Url> = match &relay_url {
+        Some(b) => b.parse().ok(),
+        None => match load_settings(&Paths::detect()).auth_proxy() {
+            Some(p) => {
+                let norm = oauth::parse_proxy_url(p)?;
+                Some(norm.parse::<tauri::Url>().map_err(|e| i18n::trf("err.proxy.invalid", &[("e", &e.to_string())]))?)
+            }
+            None => None,
+        },
+    };
+    // 上一轮（还在加载的 / 已在轮询的）流程到此作废：清标记并回收它的转发器
+    let superseded: Vec<String> = {
+        let loading = loading_flow_guard();
+        let pending = pending_oauth_guard();
+        [loading.as_ref().cloned(), pending.as_ref().map(|p| p.flow.clone())]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    *loading_flow_guard() = None;
     *pending_oauth_guard() = None;
+    if !superseded.is_empty() {
+        crate::stickypx::drop_flow_relays(&superseded);
+    }
     if let Some(w) = app.get_webview_window("login") {
         let _ = w.close();
     }
-    let flow = uuid::Uuid::new_v4().to_string();
     flowlog::log(&flow, "begin", &format!("provider={provider} auto={auto} proxy={} client_ver={}", if proxy_url.is_some() { "on" } else { "off" }, quota::zcode_app_version()));
     let mid = uuid::Uuid::new_v4().to_string();
-    let (p_init, m_init) = (provider.clone(), mid.clone());
-    let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init))
-        .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            flowlog::log(&flow, "init-fail", &e);
-            return Err(e);
-        }
-        Err(e) => {
-            let m = i18n::trf("err.oauth.flow", &[("e", &e.to_string())]);
-            flowlog::log(&flow, "init-fail", &m);
-            return Err(m);
-        }
-    };
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let srv_flow = init.poll_url.rsplit('/').next().unwrap_or("");
-        let expires_in = init.expires_at_ms.saturating_sub(now) / 1000;
-        flowlog::log(
-            &flow,
-            "init-ok",
-            &format!("server_flow={srv_flow} expires_in={expires_in}s interval={}ms", init.poll_interval_ms),
-        );
-    }
-    let url = init.authorize_url.clone();
-    let state = init.state.clone();
-    let poll_cfg = PollCfg {
-        url: init.poll_url.clone(),
-        token: init.poll_token.clone(),
-        expires_at_ms: init.expires_at_ms,
-        interval_ms: init.poll_interval_ms,
-    };
-    *pending_oauth_guard() = Some(PendingOAuth {
-        provider: provider.clone(),
-        state: state.clone(),
-        flow: flow.clone(),
-    });
 
     let login_root = app
         .path()
@@ -502,22 +550,54 @@ async fn oauth_begin(
         .map_err(|e| i18n::trf("err.oauth.appdata", &[("e", &e.to_string())]))?
         .join("login-webview");
     sweep_login_profiles(&login_root);
+    sweep_data_stores(&app);
     let profile_dir = login_root.join(&flow);
 
+    // 每个 flow 一个独立的 WKWebsiteDataStore。
+    //
+    // ⚠ **`data_directory` 在 macOS 上是个空操作** —— wry 的 `WebContextImpl`
+    //   在非 gtk 平台是空 struct（`fn new(_: Option<&Path>)` 直接丢路径），
+    //   `wkwebview/mod.rs` 选数据目录时只看 `incognito` 和 `data_store_identifier`，
+    //   压根不读 `data_directory`。于是没有 identifier 时一律落到
+    //   `defaultDataStore` —— **所有 flow 共享同一个浏览器环境**，
+    //   上一个注册号的 cookie / localStorage / IndexedDB 全都还在，
+    //   风控一眼就能把两个号串起来。`login-webview/` 下那几十个 0 字节目录
+    //   就是证据：目录建了，数据一个字节没进去。
+    //
+    // `data_store_identifier` 是 WKWebView 上 `data_directory` 的替代（macOS 14+）：
+    // 每个 id 一个持久数据目录，彼此隔离。flow 是 v4 UUID，直接当 id 用。
+    let store_id = uuid::Uuid::parse_str(&flow)
+        .map(|u| u.as_u128().to_be_bytes())
+        .unwrap_or_else(|_| [0u8; 16]);
+
     let app2 = app.clone();
-    let (provider2, state2, flow2, mid2) = (provider.clone(), state.clone(), flow.clone(), mid.clone());
+    let (provider2, flow2, mid2) = (provider.clone(), flow.clone(), mid.clone());
     let flow_close = flow.clone();
+    // 先开窗后导航：建窗时还不知道 authorize 地址，CFG.return_url 留空，
+    // driver 落地授权页时自己记下（zpool-driver.js tick 里的 returnUrl 捕获）
     let driver_script = driver::bootstrap_script(&json!({
         "mode": assist_mode,
         "provider": provider,
-        "return_url": url,
+        "return_url": "",
         "auto": auto,
     }));
     let flow_driver = flow.clone();
+    // 回调要比对 state；state 要等 init 回来才有，经这个槽交给 on_navigation
+    let state_slot: std::sync::Arc<Mutex<String>> = std::sync::Arc::new(Mutex::new(String::new()));
+    let state_nav = state_slot.clone();
+    let (mode_retry, auto_retry) = (assist_mode.clone(), auto);
+    // 初始页：粘性开 = 转发器自己的 /loading（真 origin、无 CSP 注入）；关 = data: 页
+    // （直连 init 只要 1~2s，加载页一闪而过）。两者都是本机页，不出网。
+    let initial_url: tauri::Url = match &relay_url {
+        Some(b) => format!("{b}/loading")
+            .parse::<tauri::Url>()
+            .map_err(|e| i18n::trf("err.oauth.window", &[("e", &e.to_string())]))?,
+        None => login_loading_page_url(),
+    };
     let mut builder = tauri::WebviewWindowBuilder::new(
         &app,
         "login",
-        tauri::WebviewUrl::External(url.parse::<tauri::Url>().map_err(|e| i18n::trf("err.oauth.bad_authorize_url", &[("e", &e.to_string())]))?),
+        tauri::WebviewUrl::External(initial_url),
     )
     .title(i18n::tr("title.login"))
     .theme(Some(tauri::Theme::Dark))
@@ -526,62 +606,333 @@ async fn oauth_begin(
     .resizable(true)
     .user_agent(oauth::LOGIN_WINDOW_UA)
     .initialization_script(&driver_script)
-    .data_directory(profile_dir);
+    .data_directory(profile_dir)
+    // macOS 14+：真正隔离的那一步（`data_directory` 在 mac 上不生效，见上）。
+    // Windows 忽略它、走 `data_directory`；Linux 两者都不生效但也不共享账号态。
+    .data_store_identifier(store_id);
     if let Some(u) = proxy_url {
         builder = builder.proxy_url(u);
     }
     builder
-    .on_navigation(move |url| {
-        if url.scheme() == driver::SENTINEL_SCHEME {
-            match driver::parse_message(&url.to_string()) {
-                Some(msg) => {
-                    flowlog::log(&flow_driver, "drv", &driver::summarize(&msg));
-                    let _ = app2.emit("reg://event", msg);
+        .on_navigation(move |url| {
+            if url.scheme() == driver::SENTINEL_SCHEME {
+                match driver::parse_message(&url.to_string()) {
+                    Some(msg) => {
+                        flowlog::log(&flow_driver, "drv", &driver::summarize(&msg));
+                        let _ = app2.emit("reg://event", msg);
+                    }
+                    None => flowlog::log(&flow_driver, "driver-bad-msg", ""),
                 }
-                None => flowlog::log(&flow_driver, "driver-bad-msg", ""),
+                return false;
             }
-            return false;
-        }
-        if url.scheme() == "http" || url.scheme() == "https" {
+            // 错误页「重试」按钮：不导航，直接重开一轮（新身份、新转发器、新窗口）
+            if url.scheme() == RETRY_SCHEME {
+                let (a, p) = (app2.clone(), provider2.clone());
+                let (m, au) = (mode_retry.clone(), auto_retry);
+                let fd = flow_driver.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = oauth_begin_impl(a, p, Some(m), Some(au)) {
+                        flowlog::log(&fd, "retry-fail", &e);
+                    }
+                });
+                return false;
+            }
+            if url.scheme() == "http" || url.scheme() == "https" {
+                let full = url.to_string();
+                let short: String = full.chars().take(170).collect();
+                flowlog::log(&flow_driver, "nav", &short);
+            }
+            if url.scheme() != "zcode" {
+                return true;
+            }
             let full = url.to_string();
-            let short: String = full.chars().take(170).collect();
-            flowlog::log(&flow_driver, "nav", &short);
-        }
-        if url.scheme() != "zcode" {
-            return true;
-        }
-        let full = url.to_string();
-        let (app3, p3, s3, f3, m3) = (app2.clone(), provider2.clone(), state2.clone(), flow2.clone(), mid2.clone());
-        tauri::async_runtime::spawn(async move {
-            finish_oauth(&app3, p3, s3, f3, m3, &full).await;
-        });
-        false
-    })
-    .build()
-    .map_err(|e| {
-        let mut pending = pending_oauth_guard();
-        if pending.as_ref().map(|p| p.flow == flow).unwrap_or(false) {
-            *pending = None;
-        }
-        let m = i18n::trf("err.oauth.window", &[("e", &e.to_string())]);
-        flowlog::log(&flow, "window-fail", &m);
-        m
-    })?;
+            let state = state_nav.lock().map(|s| s.clone()).unwrap_or_default();
+            let (app3, p3, f3, m3) = (app2.clone(), provider2.clone(), flow2.clone(), mid2.clone());
+            tauri::async_runtime::spawn(async move {
+                finish_oauth(&app3, p3, state, f3, m3, &full).await;
+            });
+            false
+        })
+        .build()
+        .map_err(|e| {
+            crate::stickypx::drop_flow_relays(&[flow.clone()]);
+            let m = i18n::trf("err.oauth.window", &[("e", &e.to_string())]);
+            flowlog::log(&flow, "window-fail", &m);
+            m
+        })?;
+    // 标记「加载中」：init 回来前窗口被关 / 被新流程抢占，后台任务据此放弃
+    *loading_flow_guard() = Some(flow.clone());
     if let Some(w) = app.get_webview_window("login") {
         let app_close = app.clone();
         w.on_window_event(move |e| {
             if let tauri::WindowEvent::CloseRequested { .. } = e {
+                // 锁序固定：先 LOADING 再 PENDING（与 oauth_begin / 后台 init 一致）
+                let mut loading = loading_flow_guard();
                 let mut pending = pending_oauth_guard();
-                if pending.as_ref().map(|p| p.flow == flow_close).unwrap_or(false) {
+                let loading_ours = loading.as_deref() == Some(flow_close.as_str());
+                let pending_ours = pending.as_ref().map(|p| p.flow == flow_close).unwrap_or(false);
+                if loading_ours || pending_ours {
                     flowlog::log(&flow_close, "cancelled", "");
-                    *pending = None;
+                    if loading_ours {
+                        *loading = None;
+                    }
+                    if pending_ours {
+                        *pending = None;
+                    }
+                    drop(pending);
+                    drop(loading);
+                    crate::stickypx::drop_flow_relays(&[flow_close.clone()]);
                     let _ = app_close.emit("reg://event", driver::closed_event());
                 }
             }
         });
     }
-    spawn_poll_loop(app.clone(), provider.clone(), flow.clone(), mid, poll_cfg);
+
+    // init 放后台：新身份的 Resin 冷隧道 15~70s，这段时间窗口显示加载页。
+    // 流程的 Rust 请求（init / poll / exchange / 落库）都走本流程的转发器。
+    let (p_init, m_init, f_init) = (provider.clone(), mid.clone(), flow.clone());
+    let (app_init, provider_init, mid_init, state_init) = (app.clone(), provider.clone(), mid.clone(), state_slot.clone());
+    let (sticky_init, sticky_poll) = (rust_sticky.clone(), rust_sticky.clone());
+    tauri::async_runtime::spawn(async move {
+        let init_proxy = sticky_init.clone();
+        let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init, init_proxy.as_ref())).await {
+            Ok(r) => r,
+            Err(e) => Err(i18n::trf("err.oauth.flow", &[("e", &e.to_string())])),
+        };
+        // 加载期间窗口被关 / 被新流程抢占：本轮作废，只回收
+        let ours = loading_flow_guard().as_deref() == Some(f_init.as_str());
+        let init = match init {
+            Ok(v) if ours => v,
+            Ok(_) => {
+                flowlog::log(&f_init, "init-superseded", "");
+                crate::stickypx::drop_flow_relays(&[f_init]);
+                return;
+            }
+            Err(e) => {
+                flowlog::log(&f_init, "init-fail", &e);
+                if ours {
+                    show_login_error(&app_init, &f_init, &e);
+                } else {
+                    crate::stickypx::drop_flow_relays(&[f_init]);
+                }
+                return;
+            }
+        };
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let srv_flow = init.poll_url.rsplit('/').next().unwrap_or("");
+            let expires_in = init.expires_at_ms.saturating_sub(now) / 1000;
+            flowlog::log(
+                &f_init,
+                "init-ok",
+                &format!("server_flow={srv_flow} expires_in={expires_in}s interval={}ms", init.poll_interval_ms),
+            );
+        }
+        let url: tauri::Url = match init.authorize_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                let m = i18n::trf("err.oauth.bad_authorize_url", &[("e", &e.to_string())]);
+                flowlog::log(&f_init, "init-fail", &m);
+                show_login_error(&app_init, &f_init, &m);
+                return;
+            }
+        };
+        let poll_cfg = PollCfg {
+            url: init.poll_url.clone(),
+            token: init.poll_token.clone(),
+            expires_at_ms: init.expires_at_ms,
+            interval_ms: init.poll_interval_ms,
+            sticky: sticky_poll,
+        };
+        {
+            // 二次确认还是本 flow（init 期间可能被关 / 被抢占）；锁序同上
+            let mut loading = loading_flow_guard();
+            if loading.as_deref() != Some(f_init.as_str()) {
+                drop(loading);
+                crate::stickypx::drop_flow_relays(&[f_init]);
+                return;
+            }
+            *state_init.lock().unwrap_or_else(|p| p.into_inner()) = init.state.clone();
+            *pending_oauth_guard() = Some(PendingOAuth {
+                provider: provider_init.clone(),
+                state: init.state.clone(),
+                flow: f_init.clone(),
+            });
+            *loading = None;
+        }
+        spawn_poll_loop(app_init.clone(), provider_init, f_init.clone(), mid_init, poll_cfg);
+        // init 成功 → 加载页先切「通道已打通」（没有写死延迟，只是状态展示），再导航
+        if let Some(w) = app_init.get_webview_window("login") {
+            let _ = w.eval("window.__zpoolLoadingReady && window.__zpoolLoadingReady()");
+            // 真正导航到授权页：on_navigation 会记 nav，加载页保留到它 commit
+            if let Err(e) = w.navigate(url) {
+                flowlog::log(&f_init, "nav-fail", &e.to_string());
+            }
+        }
+    });
     Ok(json!({ "opened": true, "provider": provider, "mode": assist_mode }))
+}
+
+/// 加载中的 flow：窗口已开、init 还没回来的那一段。init 完成前窗口被关 / 被新流程
+/// 抢占，后台任务据此放弃；关闭事件也靠它补记 `cancelled`。
+static LOADING_FLOW: Mutex<Option<String>> = Mutex::new(None);
+
+fn loading_flow_guard() -> std::sync::MutexGuard<'static, Option<String>> {
+    match LOADING_FLOW.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// 错误页「重试」按钮走的哨兵 scheme（由 `on_navigation` 截获，不真的导航）。
+const RETRY_SCHEME: &str = "zpool-retry";
+
+/// 预开隧道的目标：流程里**最先**要连的就是 init 的 `zcode.z.ai:443`（两个 provider
+/// 的 init 都走它）。预开它之后：init 的 CONNECT 直接命中 `parked` 槽（秒回），且身份
+/// 已热——之后授权页（chat.z.ai）的隧道就快了。authorize 地址实际由服务端下发，这里
+/// 不猜页面目标，猜错也只是预开的流闲置过期，无副作用。
+fn preopen_target(_provider: &str) -> Option<(&'static str, &'static str)> {
+    Some(("zcode.z.ai", "443"))
+}
+
+/// init 失败：窗口内换成错误页（带「重试」），并回收本流程的转发器。
+///
+/// 粘性开时错误页也由转发器自己 serve：先导航、**过 5s 再回收**（本机单页，WebKit
+/// 拉完只要一瞬；立刻回收会连页面一起带走）。粘性关没有转发器，错误页走 `data:`。
+fn show_login_error(app: &AppHandle, flow: &str, err: &str) {
+    {
+        let mut loading = loading_flow_guard();
+        if loading.as_deref() == Some(flow) {
+            *loading = None;
+        }
+    }
+    let url = match crate::stickypx::flow_relay_url(flow) {
+        Some(b) => {
+            let u = format!("{b}/error?e={}", percent_encode(err))
+                .parse::<tauri::Url>()
+                .map_err(|e| flowlog::log(flow, "error-page-fail", &e.to_string()))
+                .ok();
+            std::thread::spawn({
+                let f = flow.to_string();
+                move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    crate::stickypx::drop_flow_relays(&[f]);
+                }
+            });
+            u
+        }
+        None => {
+            crate::stickypx::drop_flow_relays(&[flow.to_string()]);
+            Some(login_error_page_url(err))
+        }
+    };
+    if let (Some(w), Some(u)) = (app.get_webview_window("login"), url) {
+        let _ = w.navigate(u);
+    }
+}
+
+/// query 参数用的 percent-encode：非 unreserved 字节按字节编码（UTF-8 多字节也安全）。
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// [`percent_encode`] 的逆：`%XX` 逐字节解回来，`+` 不当空格（错误文本里可能真有加号）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(b) = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const LOADING_CSS: &str = "html,body{margin:0;height:100%;background:#111318;color:#e6e8ee;font:14px/1.6 -apple-system,system-ui,sans-serif}.wrap{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:32px;text-align:center}.spin{width:36px;height:36px;border-radius:50%;border:3px solid #2a2f3a;border-top-color:#6ea8fe;animation:r 1s linear infinite}@keyframes r{to{transform:rotate(360deg)}}.t{font-size:15px;font-weight:600}.s{color:#8b93a7;font-variant-numeric:tabular-nums}.h{color:#6b7280;font-size:12px;max-width:360px}";
+
+const ERROR_CSS: &str = "html,body{margin:0;height:100%;background:#111318;color:#e6e8ee;font:14px/1.6 -apple-system,system-ui,sans-serif}.wrap{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:32px;text-align:center}.t{font-size:15px;font-weight:600}.e{color:#f87171;font-size:12px;word-break:break-all;max-width:400px;max-height:120px;overflow:auto;background:#1a1d25;border-radius:8px;padding:10px 12px;text-align:left}.h{color:#8b93a7;font-size:12px;max-width:380px}button{margin-top:6px;padding:8px 22px;border-radius:8px;border:0;background:#3b82f6;color:#fff;font-size:14px;cursor:pointer}";
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// 加载页 HTML：暗色、转圈、已等待秒数。
+///
+/// 不是写死延迟：页面只负责显示秒数，真正停留多久取决于后台 init（Resin 冷隧道
+/// 15~70s）。init 一成功，Rust 侧调 `window.__zpoolLoadingReady()` 把标题换成
+/// 「通道已打通」，用户能看出进展、不是干等。
+fn login_loading_html() -> String {
+    let title = html_escape(&i18n::tr("login.loading.title"));
+    let hint = html_escape(&i18n::tr("login.loading.hint"));
+    // 文案经 JSON 编码后嵌进 JS，由页面自己填秒数
+    let waited = serde_json::to_string(&i18n::tr("login.loading.waited")).unwrap_or_else(|_| "\"\"".into());
+    let ready = serde_json::to_string(&i18n::tr("login.loading.ready")).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>{css}</style></head><body>\
+<div class=\"wrap\"><div class=\"spin\"></div><div class=\"t\">{title}</div><div class=\"s\" id=\"w\"></div><div class=\"h\">{hint}</div></div>\
+<script>var T={waited};var R={ready};var n=0;(function tick(){{var e=document.getElementById('w');if(e)e.textContent=T.replace('{{s}}',n);n+=1;setTimeout(tick,1000);}})();\
+window.__zpoolLoadingReady=function(){{var t=document.querySelector('.t');if(t)t.textContent=R;var h=document.querySelector('.h');if(h)h.style.display='none';}};</script>\
+</body></html>",
+        css = LOADING_CSS,
+    )
+}
+
+/// 错误页 HTML：错误原文 + 「重试」按钮（走 [`RETRY_SCHEME`] 哨兵）。
+fn login_error_html(err: &str) -> String {
+    let title = html_escape(&i18n::tr("login.error.title"));
+    let hint = html_escape(&i18n::tr("login.error.hint"));
+    let retry = html_escape(&i18n::tr("login.error.retry"));
+    let err = html_escape(err);
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>{css}</style></head><body>\
+<div class=\"wrap\"><div class=\"t\">{title}</div><div class=\"e\">{err}</div><div class=\"h\">{hint}</div>\
+<button onclick=\"location.href='{scheme}://retry'\">{retry}</button></div></body></html>",
+        css = ERROR_CSS,
+        scheme = RETRY_SCHEME,
+    )
+}
+
+/// HTML → `data:text/html` URL：除 unreserved 字符外全部按字节 percent-encode（中文多字节也安全）。
+fn data_url(html: &str) -> tauri::Url {
+    let mut s = String::with_capacity(html.len() * 3);
+    s.push_str("data:text/html;charset=utf-8,");
+    for b in html.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => s.push(b as char),
+            _ => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    // 纯本机构造、字符集受控，解析不可能失败
+    s.parse().unwrap_or_else(|e| panic!("加载页 data URL 非法: {e}"))
+}
+
+fn login_loading_page_url() -> tauri::Url {
+    data_url(&login_loading_html())
+}
+
+fn login_error_page_url(err: &str) -> tauri::Url {
+    data_url(&login_error_html(err))
 }
 
 #[tauri::command]
@@ -809,6 +1160,29 @@ async fn pool_reset(app: AppHandle, email: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 批量把状态改回「未验证」，好重新注册。
+///
+/// 注册失败的号留在 `failed`，而 `mboxVerify` 只挑 `new` —— 于是一批失败号
+/// 就永远卡在列表里（`mboxRetryFailed` 只认当次运行的内存结果，重启就没了）。
+///
+/// `emails` 为空 = 按 `statuses` 全库筛。`statuses` 为空 = 除 `verified` 外都重置
+/// （已验证的是真号，重置了会被当成新号再注册一遍）。
+#[tauri::command]
+async fn pool_reset_many(
+    app: AppHandle,
+    emails: Vec<String>,
+    statuses: Vec<String>,
+) -> Result<Value, String> {
+    let _guard = store_guard();
+    let root = Paths::detect().store_dir();
+    let mut accounts = pool::load(&root);
+    let reset = pool::reset_pick(&mut accounts, &emails, &statuses);
+    pool::save(&root, &accounts)?;
+    drop(_guard);
+    let _ = app.emit("pool-changed", ());
+    Ok(json!({ "reset": reset, "total": accounts.len() }))
+}
+
 #[tauri::command]
 async fn pool_upsert(app: AppHandle, line: String) -> Result<Value, String> {
     let Some((email, password, client_id, refresh_token)) = pool::parse_lines(&line).into_iter().next() else {
@@ -911,6 +1285,10 @@ async fn reg_set_mode(app: AppHandle, mode: String) -> Result<String, String> {
     Ok(m)
 }
 
+/// `tauri.conf.json` 里的 `identifier`。WKWebView 把自定义 data store 放在
+/// `~/Library/WebKit/<identifier>/WebsiteDataStore/<uuid>/`，扫旧 store 要用它。
+const IDENTIFIER: &str = "com.zpool.app";
+
 fn sweep_login_profiles(root: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
@@ -919,6 +1297,96 @@ fn sweep_login_profiles(root: &std::path::Path) {
         if meta.is_dir() && meta.modified().map(|m| m < cutoff).unwrap_or(false) {
             let _ = std::fs::remove_dir_all(e.path());
         }
+    }
+}
+
+/// 清掉过期的 WKWebsiteDataStore。
+///
+/// `data_store_identifier` 建出来的 store 是**持久**的，落在
+/// `~/Library/WebKit/<identifier>/WebsiteDataStore/<uuid>/`，不在 `login-webview/`
+/// 下 —— 所以 `sweep_login_profiles` 删目录删不到它们，注册几十个号就攒几十个
+/// （每个一份完整 cookie jar + IndexedDB + 缓存）。
+///
+/// 异步、best-effort：拿不到 id 列表（非 apple / 主线程还没就绪）就什么都不做，
+/// 下次再扫。正在用的 store 删不掉（WK 会报 in-use），无所谓 —— 那个是刚建的。
+#[cfg(target_vendor = "apple")]
+fn sweep_data_stores(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        {
+            let ids = match app.fetch_data_store_identifiers().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let root = match app.path().app_data_dir() {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+            let dir_root = root.join("../../WebKit").join(IDENTIFIER).join("WebsiteDataStore");
+            let cutoff = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(7 * 24 * 3600);
+            for b in ids {
+                let uuid = uuid::Uuid::from_bytes(b);
+                let path = dir_root.join(uuid.to_string());
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|m| m < cutoff)
+                    .unwrap_or(false);
+                if stale {
+                    // remove 失败（in-use 等）就留着，下次再扫
+                    if app.remove_data_store(b).await.is_ok() {
+                        flowlog::log("reg", "store-sweep", &uuid.to_string());
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn sweep_data_stores(_app: &AppHandle) {}
+
+/// 本 app 名下所有 WKWebsiteDataStore（hex id + 目录 mtime 秒）。
+///
+/// `data_store_identifier` 建出来的 store **不在** `login-webview/` 下，而在
+/// `~/Library/WebKit/<bundle-id>/WebsiteDataStore/<uuid>/` —— 光删
+/// `login-webview/` 的目录清不掉它们，注册几十个号就攒几十个。
+///
+/// mtime 从磁盘上读（WKWebsiteDataStore 的目录名就是 flow 的 UUID，
+/// 和 `login-webview/` 下那个同名，所以两边能对上）。
+#[tauri::command]
+async fn reg_data_stores(app: AppHandle) -> Result<Value, String> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let ids = app
+            .fetch_data_store_identifiers()
+            .await
+            .map_err(|e| e.to_string())?;
+        let root = app
+            .path()
+            .app_data_dir()
+            .map(|d| d.join("../../WebKit").join(IDENTIFIER))
+            .ok();
+        let mut out = vec![];
+        for b in ids.iter() {
+            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            // 目录名是 UUID 的**标准写法**（带连字符、小写）
+            let uuid = uuid::Uuid::from_bytes(*b).to_string();
+            let mut mtime: Option<i64> = None;
+            if let Some(root) = root.as_deref() {
+                let dir = root.join("WebsiteDataStore").join(&uuid);
+                if let Ok(m) = std::fs::metadata(&dir).and_then(|m| m.modified()) {
+                    mtime = m.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
+                }
+            }
+            out.push(json!({ "id": hex, "uuid": uuid, "mtime": mtime }));
+        }
+        return Ok(json!({ "count": out.len(), "stores": out }));
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = app;
+        Ok(json!({ "count": 0, "stores": [], "note": "仅 macOS/iOS 有自定义 data store" }))
     }
 }
 
@@ -939,6 +1407,24 @@ async fn set_auth_proxy(app: AppHandle, on: bool, url: Option<String>) -> Result
         s.auth_proxy_on = Some(on);
         s.auth_proxy_url = normalized;
         save_settings(&paths, &s)?;
+    }
+    let _ = app.emit("state-changed", ());
+    Ok(())
+}
+
+/// 粘性代理（Resin）：一账号一出口 IP。基址 + 全局密码 + 平台名。
+#[tauri::command]
+async fn set_sticky_proxy(app: AppHandle, on: bool, url: String, proxy_pass: Option<String>, platform: Option<String>) -> Result<(), String> {
+    {
+        let _guard = store_guard();
+        let paths = Paths::detect();
+        store::set_sticky_proxy(
+            &paths,
+            on,
+            &url,
+            proxy_pass.as_deref().unwrap_or(""),
+            platform.as_deref().unwrap_or(""),
+        )?;
     }
     let _ = app.emit("state-changed", ());
     Ok(())
@@ -977,14 +1463,20 @@ async fn finish_oauth(app: &AppHandle, provider: String, state: String, flow: St
                 flowlog::log(&flow, "deeplink-state-mismatch", "");
                 return Err(i18n::tr("err.oauth.state"));
             }
-            let exchanged = match oauth::exchange_token(&provider, &code, &state, &mid) {
+            // 流程流量统一走本流程的转发器（粘性开时 init 也是经它打的隧道）；
+            // 转发器已回收（流程早已结束）才回落直连 Resin 的 flow 身份
+            let sticky = crate::stickypx::flow_proxy(&flow)
+                .or_else(|| crate::stickypx::proxy_for(&load_settings(&Paths::detect()), &flow));
+            let exchange_sticky = sticky.clone();
+            let exchanged = match oauth::exchange_token(&provider, &code, &state, &mid, exchange_sticky.as_ref()) {
                 Ok(v) => v,
                 Err(e) => {
                     flowlog::log(&flow, "exchange-fail", &e);
                     return Err(e);
                 }
             };
-            match persist_oauth_account(&Paths::detect(), &provider, &exchanged["raw"], &flow, &mid, false) {
+            let persist_sticky = sticky.clone();
+            match persist_oauth_account(&Paths::detect(), &provider, &exchanged["raw"], &flow, &mid, false, persist_sticky.as_ref()) {
                 Ok(v) => {
                     flowlog::log(
                         &flow,
@@ -1028,6 +1520,7 @@ fn persist_oauth_account(
     flow: &str,
     mid: &str,
     poll_ready: bool,
+    sticky: Option<&ureq::Proxy>,
 ) -> Result<serde_json::Value, String> {
     let flow_still_ours = || {
         pending_oauth_guard()
@@ -1049,7 +1542,7 @@ fn persist_oauth_account(
     let t_biz = std::time::Instant::now();
     let raw_access = oauth::extract_access_token(provider, raw).unwrap_or_default();
     let access_token = if provider == "zai" && !raw_access.is_empty() {
-        match oauth::resolve_zai_business_token_diag(&raw_access) {
+        match oauth::resolve_zai_business_token_diag(&raw_access, sticky) {
             (Some(t), _) => t,
             (None, why) => {
                 flowlog::log(flow, "zai-business-fail", &why);
@@ -1068,7 +1561,7 @@ fn persist_oauth_account(
     }
     .or_else(|| {
         (!access_token.is_empty())
-            .then(|| oauth::fetch_userinfo(provider, &access_token))
+            .then(|| oauth::fetch_userinfo(provider, &access_token, sticky))
             .flatten()
     });
     let refresh_token = oauth::extract_refresh_token(provider, raw);
@@ -1081,7 +1574,7 @@ fn persist_oauth_account(
         (!access_token.is_empty()).then_some(access_token.as_str()),
         refresh_token.as_deref(),
     );
-    let config = oauth::assemble_config(provider, &jwt, &access_token);
+    let config = oauth::assemble_config(provider, &jwt, &access_token, sticky);
     flowlog::log(
         flow,
         "persist-t",
@@ -1112,6 +1605,7 @@ fn persist_oauth_account(
         }
         save_account(paths, &dup)?;
         *pending_oauth_guard() = None;
+        crate::stickypx::drop_flow_relays(&[flow.to_string()]);
         return Ok(json!({ "id": dup.id, "name": dup.name, "provider": provider, "duplicate": true }));
     }
     let base = credentials
@@ -1125,8 +1619,10 @@ fn persist_oauth_account(
         });
     let name = unique_name(&accounts, &base);
     let ts = now_ts();
+    // 账号 id = 本次 flow：注册窗口与账号日后所有 API 流量共用同一个 Resin 身份
+    // （`平台.{id}`），从第一跳起一号一 IP；注册刚打热的隧道，落库后首次探测直接是热的
     let acc = Account {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: flow.to_string(),
         name: name.clone(),
         created_at: ts.clone(),
         updated_at: ts,
@@ -1135,12 +1631,14 @@ fn persist_oauth_account(
         config: Some(config),
         virtual_device_mid: Some(mid.to_string()),
         virtual_arms_uid: Some(store::new_arms_uid()),
+        disabled: false,
     };
     if !flow_still_ours() {
         return Err("__superseded__".into());
     }
     save_account(paths, &acc)?;
     *pending_oauth_guard() = None;
+    crate::stickypx::drop_flow_relays(&[flow.to_string()]);
     Ok(json!({ "id": acc.id, "name": acc.name, "provider": provider }))
 }
 
@@ -1175,12 +1673,20 @@ fn spawn_poll_loop(app: AppHandle, provider: String, flow: String, mid: String, 
                 flowlog::log(&flow, "poll-exit", "flow-done-or-replaced");
                 return;
             }
-            match oauth::poll_flow_once(&cfg.url, &cfg.token, &mid) {
+            match oauth::poll_flow_once(&cfg.url, &cfg.token, &mid, cfg.sticky.as_ref()) {
                 Ok(oauth::PollOutcome::Pending) => {}
                 Ok(oauth::PollOutcome::Ready(data)) => {
                     flowlog::log(&flow, "poll-ready", "");
                     let raw = json!({ "code": 0, "data": data });
-                    let result = persist_oauth_account(&Paths::detect(), &provider, &raw, &flow, &mid, true);
+                    let result = persist_oauth_account(
+                        &Paths::detect(),
+                        &provider,
+                        &raw,
+                        &flow,
+                        &mid,
+                        true,
+                        cfg.sticky.as_ref(),
+                    );
                     match &result {
                         Ok(v) => flowlog::log(
                             &flow,
@@ -1202,6 +1708,7 @@ fn spawn_poll_loop(app: AppHandle, provider: String, flow: String, mid: String, 
                     }
                     flowlog::log(&flow, "poll-fail", &e);
                     *pending_oauth_guard() = None;
+                    crate::stickypx::drop_flow_relays(&[flow.clone()]);
                     finalize_oauth_result(&app, Err(e));
                     return;
                 }
@@ -1216,6 +1723,7 @@ fn spawn_poll_loop(app: AppHandle, provider: String, flow: String, mid: String, 
                 }
                 flowlog::log(&flow, "poll-timeout", "");
                 *pending_oauth_guard() = None;
+                crate::stickypx::drop_flow_relays(&[flow.clone()]);
                 finalize_oauth_result(&app, Err(i18n::tr("err.oauth.expired")));
                 return;
             }
@@ -1525,6 +2033,30 @@ fn relay() -> &'static gateway::Gateway {
     RELAY.get_or_init(gateway::Gateway::new)
 }
 
+/// 上面那个命令的共享实现 —— 反代的 `/proxy/account/disable` 路由也走这里。
+/// 两处各写一遍的话，「禁用后要不要清运行态」这种细节迟早会只改到一边。
+fn disable_account(paths: &Paths, id: &str, disabled: bool, reason: Option<&str>) -> Result<Account, String> {
+    let a = {
+        let _g = store_guard();
+        store::set_account_disabled(paths, id, disabled, reason)?
+    };
+    relay().clear_account_state(id);
+    Ok(a)
+}
+
+#[tauri::command]
+async fn set_account_disabled(
+    app: AppHandle,
+    id: String,
+    disabled: bool,
+    reason: Option<String>,
+) -> Result<Account, String> {
+    let paths = Paths::detect();
+    let r = disable_account(&paths, &id, disabled, reason.as_deref());
+    rebuild_tray(&app);
+    r
+}
+
 #[tauri::command]
 async fn relay_status() -> Result<Value, String> {
     Ok(relay().status(&Paths::detect()))
@@ -1593,6 +2125,7 @@ pub fn run() {
             reg_set_mode,
             reg_close_window,
             reg_fetch_link,
+            reg_data_stores,
             pool_list,
             pool_import_pick,
             pool_remove,
@@ -1600,10 +2133,12 @@ pub fn run() {
             pool_get,
             pool_mark_verified,
             pool_reset,
+            pool_reset_many,
             pool_upsert,
             outlook_reauth_begin,
             outlook_reauth_poll,
             set_auth_proxy,
+            set_sticky_proxy,
             kill_zcode,
             set_behavior,
             set_language,
@@ -1623,6 +2158,7 @@ pub fn run() {
             relay_model_mode,
             relay_external,
             reveal_main,
+            set_account_disabled,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1682,8 +2218,100 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            show_main(app.handle());
+
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `IDENTIFIER` 是手抄的（`tauri.conf.json` 里的 `identifier`），
+    /// 抄错了 WKWebView 的 store 就扫不到、清不掉 —— 钉一下。
+    #[test]
+    fn identifier_matches_the_config() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"].as_str().unwrap(), IDENTIFIER);
+    }
+
+    /// flow 是 v4 UUID，`as_u128().to_be_bytes()` 必须无损往返 ——
+    /// 字节序错了 store 名字就对不上，等于每个 flow 又共享回同一个。
+    #[test]
+    fn flow_uuid_survives_the_round_trip() {
+        let flow = uuid::Uuid::new_v4().to_string();
+        let u = uuid::Uuid::parse_str(&flow).unwrap();
+        let bytes: [u8; 16] = u.as_u128().to_be_bytes();
+        assert_eq!(uuid::Uuid::from_bytes(bytes).to_string(), flow);
+        // 同一个 flow 两次换算必须一样（store 名字要稳定）
+        let b2: [u8; 16] = uuid::Uuid::parse_str(&flow).unwrap().as_u128().to_be_bytes();
+        assert_eq!(bytes, b2);
+    }
+
+    /// data URL：非 unreserved 字节全部 percent-encode（含中文多字节），且能被 `Url` 解析
+    #[test]
+    fn data_url_percent_encodes_everything_unreserved() {
+        let u = data_url("<a é>");
+        let s = u.as_str();
+        assert!(s.starts_with("data:text/html;charset=utf-8,%3Ca%20%C3%A9%3E"), "{s}");
+        assert_eq!(u.scheme(), "data");
+    }
+
+    /// 加载页：带 i18n 文案和秒数模板；模板占位 `{s}` 要原样落到页面 JS 里
+    #[test]
+    fn loading_page_carries_i18n_text_and_waited_template() {
+        let html = login_loading_html();
+        assert!(html.contains(&html_escape(&i18n::tr("login.loading.title"))));
+        assert!(html.contains(&format!("var T={};", serde_json::to_string(&i18n::tr("login.loading.waited")).unwrap())));
+        assert!(html.contains(".replace('{s}',n)"), "秒数模板占位要原样保留");
+        assert!(html.contains("id=\"w\""));
+        let u = login_loading_page_url();
+        assert_eq!(u.scheme(), "data");
+    }
+
+    /// 错误页：错误原文要转义（防注入），重试按钮指向 RETRY_SCHEME 哨兵
+    #[test]
+    fn error_page_escapes_error_and_points_retry_at_sentinel() {
+        let html = login_error_html("<script>alert('x')</script>\"&");
+        assert!(!html.contains("<script>alert"), "错误原文里的标签必须被转义");
+        assert!(html.contains("&lt;script&gt;alert("), "尖括号要转义: {html}");
+        assert!(html.contains("&quot;&amp;"), "引号和 & 要转义");
+        assert!(html.contains(&format!("location.href='{RETRY_SCHEME}://retry'")));
+        assert!(html.contains(&html_escape(&i18n::tr("login.error.retry"))));
+    }
+
+    /// 哨兵 scheme 与 driver 的不同，且不是 http/https/zcode（不会被别的分支截走）
+    #[test]
+    fn retry_scheme_is_distinct() {
+        assert_ne!(RETRY_SCHEME, driver::SENTINEL_SCHEME);
+        assert!(!matches!(RETRY_SCHEME, "http" | "https" | "zcode"));
+        let u: tauri::Url = format!("{RETRY_SCHEME}://retry").parse().unwrap();
+        assert_eq!(u.scheme(), RETRY_SCHEME);
+    }
+
+    /// 预开目标：init 的 zcode.z.ai 对所有 provider 都一样；未知 provider 也预开
+    #[test]
+    fn preopen_target_by_provider() {
+        assert_eq!(preopen_target("zai"), Some(("zcode.z.ai", "443")));
+        assert_eq!(preopen_target("bigmodel"), Some(("zcode.z.ai", "443")));
+        assert_eq!(preopen_target("nope"), Some(("zcode.z.ai", "443")));
+    }
+
+    /// 错误文本进 query 再出 query 要原样回来（中文、%、空格、&、+）
+    #[test]
+    fn percent_roundtrip_preserves_error_text() {
+        let raw = "冷隧道失败 <a> & b+c 502%";
+        let enc = percent_encode(raw);
+        assert!(!enc.contains(' ') && !enc.contains('&'), "空格和 & 要编码: {enc}");
+        assert_eq!(percent_decode(&enc), raw);
+        // 独立 sanity：UTF-8 多字节逐字节编码
+        assert_eq!(percent_encode("a é"), "a%20%C3%A9");
+        assert_eq!(percent_decode("a%20%C3%A9"), "a é");
+        // 畸形序列不炸、原样保留
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+    }
 }

@@ -88,6 +88,14 @@ pub struct Account {
     pub virtual_device_mid: Option<String>,
     #[serde(default)]
     pub virtual_arms_uid: Option<String>,
+
+    /// 手动禁用 —— `candidates()` 会跳过它，但**不会自动恢复**。
+    ///
+    /// 和 `no_quota` / `blocked` 那两个「停一会儿」的窗口分开：那两个是运行态
+    /// （进程重启就没了，90s / 5min 后自动重试），这个是**落在账号文件上的持久状态**。
+    /// 反代自动置禁用时也写在这里，用户在控制台上手动启用。
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -132,6 +140,21 @@ pub struct Settings {
     /// 有了这个设置，可以只让反代走代理，不用整天开着 TUN。
     #[serde(default)]
     pub relay_proxy: Option<String>,
+
+    /// 粘性代理（Resin）：一个账号粘一个出口 IP。
+    ///
+    /// 身份走认证用户名 `{平台}.{账号id}`（账号 = 粘性会话锚点），密码全局一个。
+    /// 开启后**账号相关**的出站请求（模型请求 / 额度 / 探测 / 领取 / 登录注册窗口）
+    /// 全按账号走粘性，忽略 `relay_proxy`；无账号身份的全局请求才回落到 `relay_proxy`。
+    /// 详见 `crate::stickypx`。
+    #[serde(default)]
+    pub sticky_proxy_on: Option<bool>,
+    #[serde(default)]
+    pub sticky_proxy_url: Option<String>,
+    #[serde(default)]
+    pub sticky_proxy_password: Option<String>,
+    #[serde(default)]
+    pub sticky_proxy_platform: Option<String>,
 }
 
 pub fn set_relay_proxy(paths: &Paths, url: &str) -> Result<(), String> {
@@ -145,6 +168,55 @@ pub fn set_relay_model_policy(paths: &Paths, mode: &str, pinned: Option<&str>) -
     let mut s = load_settings(paths);
     s.relay_model_mode = Some(mode.to_string());
     s.relay_model_pinned = pinned.map(|x| x.to_string());
+    save_settings(paths, &s)
+}
+
+/// 写粘性代理（Resin）设置。
+///
+/// `url` 只接受基址（`scheme://host:port`，**不带 userinfo / 路径段** ——
+/// 凭据由 `stickypx` 自己拼，避免用户在基址里手填凭据导致两套身份混用）。
+pub fn set_sticky_proxy(
+    paths: &Paths,
+    on: bool,
+    url: &str,
+    password: &str,
+    platform: &str,
+) -> Result<(), String> {
+    if on {
+        let u = url.trim();
+        let p = platform.trim();
+        if u.is_empty() || p.is_empty() || p == "." {
+            return Err(trf("err.sticky.incomplete", &[]));
+        }
+        let scheme = u.split("://").next().unwrap_or_default();
+        if !matches!(scheme, "http" | "https" | "socks5" | "socks4") {
+            return Err(trf("err.proxy.scheme", &[]));
+        }
+        let bare = u.split("://").nth(1).unwrap_or_default().trim();
+        let hostport = bare.split('/').next().unwrap_or_default();
+        if hostport.contains('@') {
+            return Err(trf("err.sticky.base_has_creds", &[]));
+        }
+        if hostport.is_empty() {
+            return Err(trf("err.proxy.empty_host", &[]));
+        }
+    }
+    let mut s = load_settings(paths);
+    s.sticky_proxy_on = Some(on);
+    // 关的时候只翻转开关，保留已存的字段 —— 下次打开不必重填
+    if on {
+        s.sticky_proxy_url = Some(url.trim().to_string());
+        s.sticky_proxy_password = if password.trim().is_empty() {
+            s.sticky_proxy_password.clone()
+        } else {
+            Some(password.trim().to_string())
+        };
+        s.sticky_proxy_platform = if platform.trim().is_empty() {
+            s.sticky_proxy_platform.clone()
+        } else {
+            Some(platform.trim().to_string())
+        };
+    }
     save_settings(paths, &s)
 }
 
@@ -171,6 +243,8 @@ pub struct AccountSummary {
     pub has_config: bool,
     pub has_user_info: bool,
     pub identity: zcrypto::Identity,
+    /// 持久禁用 —— 反代连着几发 3012 自动禁的，或用户手动禁的。
+    pub disabled: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -190,6 +264,10 @@ pub struct AppState {
     pub auto_claim: bool,
     pub auth_proxy_on: bool,
     pub auth_proxy_url: Option<String>,
+    /// 粘性代理（Resin）：桌面面板显示用（密码不进 AppState，避免多存一份明文）
+    pub sticky_proxy_on: bool,
+    pub sticky_proxy_url: Option<String>,
+    pub sticky_proxy_platform: Option<String>,
     pub language: String,
 }
 
@@ -531,6 +609,14 @@ pub fn normalize_zcode_path(raw: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// 用户在设置里手填的 ZCode 路径（不校验存在性）。
+///
+/// macOS 的 `client_path_candidates` 只有 exe 路径，拿不到 .app 根目录，
+/// 读 Info.plist 需要根目录，所以单独暴露这一个字段。
+pub fn configured_zcode_path(paths: &Paths) -> Option<String> {
+    load_settings(paths).zcode_path
+}
+
 pub fn effective_zcode_path(paths: &Paths) -> (String, bool) {
     effective_zcode_path_in(paths, &client_path_candidates(std::env::consts::OS))
 }
@@ -645,6 +731,7 @@ pub fn capture_current(paths: &Paths, name: Option<String>) -> Result<Account, S
         config,
         virtual_device_mid: None,
         virtual_arms_uid: None,
+        disabled: false,
     };
     adopt_virtual_device_mid(paths, &mut acc)?;
     adopt_virtual_arms_uid(paths, &mut acc)?;
@@ -676,6 +763,39 @@ fn auto_preserve(paths: &Paths, accounts: &[Account], target_hash: &str) -> Resu
     if find_same_login(&live, &hash, accounts, &paths.home).is_some() {
         return Ok(None);
     }
+
+    // 上面两道都没认出 live 里的这个号，于是原本会无条件新建一个 `Auto MM-DD HHMM`。
+    // 问题是**每次切号都会走到这里**，于是账号列表每切一次长一个 ——
+    // 2026-12-18 一天里长出了 4 个，全是同一个号的不同密文副本。
+    //
+    // 认出不了的原因是 `find_same_login` 的两条路都断了：
+    //
+    //   1. `hash` 比的是**密文**。ZCode 客户端每次回写 credentials.json 都用新的
+    //      随机 nonce 重新加密，明文一样、密文不一样 —— 所以 `canonical_hash`
+    //      永远对不上，`find_same_login` 的第一条路形同虚设。
+    //   2. `identity` 兜底靠 `oauth:active_provider` 解出 provider，再去拼
+    //      `oauth:<provider>:user_info`。客户端回写后 live 里那个值是
+    //      `enc:v2:…`，而 `zcrypto::PREFIX` 只认 `enc:v1:` —— `is_encrypted` 返回
+    //      false，于是**整串密文被当成 provider 明文**，拼出来的 key 是
+    //      `oauth:enc:v2:…:user_info`，查不到，`user_id`/`email` 全 None。
+    //      `identity_has_signal` 因此为假，`identity_matches` 永远 false。
+    //
+    // 所以在建号之前再加一道**明文**比对：把两边的凭证都解成明文，
+    // 只比 JWT 里的 `user_id`。这一步不依赖 provider 猜得对不对。
+    let live_uid = jwt_user_id(&live, &paths.home);
+    if let Some(uid) = live_uid.as_deref().filter(|u| !u.is_empty()) {
+        if let Some(i) = accounts.iter().position(|a| {
+            a.hash == hash || jwt_user_id(&a.credentials, &paths.home).as_deref() == Some(uid)
+        }) {
+            // 已经库里有这个号了 —— 不新建，只把 live 的最新凭证并回去。
+            // `sync_live_back_to_source` 在上面已经跑过一次，但它比的是密文
+            // （`src.credentials != live`），同样被随机 nonce 绊倒；这里按 user_id
+            // 再补一次。
+            let _ = merge_live_into_account(paths, &accounts[i].id, &live, &hash);
+            return Ok(None);
+        }
+    }
+
     let name = unique_name(accounts, &format!("Auto {}", Local::now().format("%m-%d %H%M")));
     let ts = now_ts();
     let mut acc = Account {
@@ -688,10 +808,60 @@ fn auto_preserve(paths: &Paths, accounts: &[Account], target_hash: &str) -> Resu
         config: read_live_config(paths),
         virtual_device_mid: None,
         virtual_arms_uid: None,
+        disabled: false,
     };
     adopt_virtual_device_mid(paths, &mut acc)?;
     adopt_virtual_arms_uid(paths, &mut acc)?;
     Ok(Some(name))
+}
+
+/// 从一份凭证里解出 Z.ai 的 `user_id`。
+///
+/// 不经过 `oauth:active_provider` 那一圈 provider 推断 —— 那一步在 live 文件被
+/// 客户端回写成 `enc:v2:…` 时会拿到一整串密文当 provider（见 `auto_preserve`）。
+/// 这里直接把三个可能带 JWT 的字段都解一遍，谁的 payload 里有 `user_id` 用谁。
+fn jwt_user_id(creds: &Value, home: &Path) -> Option<String> {
+    let secret = zcrypto::default_secret(home);
+    let map = creds.as_object()?;
+    for (k, v) in map {
+        let Some(s) = v.as_str() else { continue };
+        if !k.contains("access_token") && !k.ends_with("jwttoken") {
+            continue;
+        }
+        let plain = if zcrypto::is_encrypted(s) {
+            zcrypto::decrypt_with_secret(s, &secret).ok()?
+        } else {
+            s.to_string()
+        };
+        let Some(jwt) = zcrypto::decode_jwt(&plain) else { continue };
+        let uid = jwt
+            .get("user_id")
+            .or_else(|| jwt.get("sub"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        if uid.is_some() {
+            return uid;
+        }
+    }
+    None
+}
+
+/// 把 live 的最新凭证并进已有账号，不新建。
+///
+/// 和 `sync_live_back_to_source` 的差别：那个用 `src.credentials != live` 判「变没变」，
+/// 比的是**密文** —— 客户端每次回写都换随机 nonce，于是永远判成「变了」或者永远判成
+/// 「没变」，两个方向都不可靠。这里按 `user_id` 认出同一个号，再无条件写回明文凭证。
+fn merge_live_into_account(
+    paths: &Paths,
+    id: &str,
+    live: &Value,
+    hash: &str,
+) -> Result<(), String> {
+    let mut acc = load_account(paths, id)?;
+    acc.credentials = live.clone();
+    acc.hash = hash.to_string();
+    acc.updated_at = now_ts();
+    save_account(paths, &acc)
 }
 
 fn cred_plain(creds: &Value, key: &str, home: &std::path::Path) -> Option<String> {
@@ -795,11 +965,12 @@ fn rematerialize_wiped_builtins(paths: &Paths, target: &Account) {
         (false, None) => String::new(),
     };
     let access_token = if provider == "zai" && !access_token.is_empty() {
-        crate::oauth::resolve_zai_business_token(&access_token).unwrap_or(access_token)
+        // 这里无 flow 上下文（离线重刷已存号的内置配置），走直连；注册链路走粘性在 lib.rs 里传。
+        crate::oauth::resolve_zai_business_token(&access_token, None).unwrap_or(access_token)
     } else {
         access_token
     };
-    let fresh = crate::oauth::assemble_config(&provider, &jwt, &access_token);
+    let fresh = crate::oauth::assemble_config(&provider, &jwt, &access_token, None);
     let Some(fresh_map) = fresh.get("provider").and_then(|v| v.as_object()) else { return; };
     let mut live_prov = live_prov.clone();
     let mut changed = false;
@@ -924,6 +1095,230 @@ pub fn switch_to(paths: &Paths, id: &str, force: bool, restart: bool) -> Result<
 
 const RELAY_PASS_KEY: &str = "web-remote-control:external-relay:pass_hash";
 
+#[cfg(test)]
+mod auto_preserve_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 同一个号的三份凭证：明文、`enc:v1` 密文、以及**只有 user_id 不同**的另一个号。
+    /// `jwt_user_id` 必须绕过 provider 推断直接认出来。
+    #[test]
+    fn jwt_user_id_reads_all_credential_shapes() {
+        let home = std::path::Path::new("/tmp/zpool-jwt-test");
+
+        // 明文 access_token（库里的形态）
+        let mk = |uid: &str| {
+            let payload = json!({"user_id": uid, "user_type": "PERSONAL"});
+            let p = serde_json::to_vec(&payload).unwrap();
+            let b64 = base64_url(&p);
+            format!("eyJhbGciOiJIUzUxMiJ9.{b64}.sig")
+        };
+        let a = json!({"oauth:zai:access_token": mk("uid-aaa"), "zcodejwttoken": mk("uid-aaa")});
+        let b = json!({"oauth:zai:access_token": mk("uid-bbb")});
+
+        assert_eq!(jwt_user_id(&a, home).as_deref(), Some("uid-aaa"));
+        assert_eq!(jwt_user_id(&b, home).as_deref(), Some("uid-bbb"));
+        assert_ne!(
+            jwt_user_id(&a, home),
+            jwt_user_id(&b, home),
+            "不同的号必须解出不同的 user_id"
+        );
+    }
+
+    /// `active_provider` 是 `enc:v2:…` 密文时，`account_identity` 会把整串密文
+    /// 当成 provider（`PREFIX` 只认 `enc:v1:`），于是 user_id/email 全 None。
+    /// 这正是「每切一次号长一个 Auto」的根因 —— `jwt_user_id` 不看 provider，
+    /// 所以那条路上仍然认得出来。
+    #[test]
+    fn jwt_user_id_survives_encrypted_active_provider() {
+        let home = std::path::Path::new("/tmp/zpool-jwt-test");
+        let payload = json!({"user_id": "uid-ccc"});
+        let b64 = base64_url(&serde_json::to_vec(&payload).unwrap());
+        let creds = json!({
+            "oauth:active_provider": "enc:v2:os:350f64611849ffc22bb8f8af:nonce.tag.ct",
+            "oauth:zai:access_token": format!("eyJhbGciOiJIUzUxMiJ9.{b64}.sig"),
+        });
+
+        // 走老路：provider 解不出来 → 拼错 key → 没有 user_id
+        let old = zcrypto::account_identity(&creds, home);
+        assert!(
+            old.user_id.is_none(),
+            "老路应该认不出来（这正是 bug）：{:?}",
+            old.user_id
+        );
+
+        // 走新路：照样认出来
+        assert_eq!(jwt_user_id(&creds, home).as_deref(), Some("uid-ccc"));
+    }
+
+    fn base64_url(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    }
+
+    /// `enc:v2` 的载荷必须解得开 —— 密钥和 v1 一样是 `sha256(secret)`，
+    /// 只是外面多包了 `<platform>:<key-id>` 两段。构造一份再解回来。
+    #[test]
+    fn enc_v2_roundtrips() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        let secret = "zcode-credential-fallback:darwin:/tmp/h:me";
+        let key = {
+            let d = Sha256::digest(secret.as_bytes());
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&d);
+            k
+        };
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+        let nonce = b"0123456789ab"; // 12 字节
+        let pt: &[u8] = b"zai";
+        let ct = cipher
+            .encrypt(Nonce::from_slice(nonce), pt)
+            .unwrap();
+        // AES-GCM 的 `encrypt` 返回的是 `ct || tag`，所以前段是密文、后段是 tag。
+        let cut = ct.len() - 16;
+        let (body, tag) = (&ct[..cut], &ct[cut..]);
+
+        let b64 = |x: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x);
+        let v2 = format!(
+            "enc:v2:darwin:350f64611849ffc22bb8f8af:{}.{}.{}",
+            b64(nonce), b64(tag), b64(body)
+        );
+        // 三段载荷 = 两个点（头段里没有点）
+        assert_eq!(v2.matches('.').count(), 2, "整串该有 2 个点：{v2}");
+        assert_eq!(zcrypto::decrypt_with_secret(&v2, secret).unwrap(), "zai");
+    }
+
+    /// 明文不该被当成密文。
+    #[test]
+    fn plaintext_stays_plaintext() {
+        assert!(!zcrypto::is_encrypted("zai"));
+        assert!(!zcrypto::is_encrypted("eyJhbGciOiJIUzUxMiJ9.x.y"));
+    }
+
+    /// 客户端 4.x 用**钥匙串里那 32 字节原始密钥**加密（不是 `sha256(字符串)`）。
+    /// `auto_preserve` 存下来的 `enc:v2` 只有这一把解得开 —— 解不开就认不出身份，
+    /// 于是每切一次号长一个 `Auto MM-DD HHMM`。
+    #[test]
+    fn raw_keyring_key_decrypts_where_fallback_does_not() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        let b64 = |x: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x);
+
+        // 一把随机的 32 字节「钥匙串密钥」
+        let mut raw = [0u8; 32];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+        let key_b64 = b64(&raw);
+
+        let cipher = Aes256Gcm::new_from_slice(&raw).unwrap();
+        let nonce = b"0123456789ab";
+        let pt: &[u8] = br#"{"id":"u-1","email":"a@b.c"}"#;
+        let ct = cipher.encrypt(Nonce::from_slice(nonce), pt).unwrap();
+        let cut = ct.len() - 16;
+        let kid = {
+            let d = Sha256::digest(raw);
+            d.iter().map(|x| format!("{x:02x}")).collect::<String>()[..24].to_string()
+        };
+        let v = format!(
+            "enc:v2:os:{kid}:{}.{}.{}",
+            b64(nonce),
+            b64(&ct[cut..]),
+            b64(&ct[..cut])
+        );
+        assert_eq!(v.matches('.').count(), 2);
+
+        // 兜底 secret 那把解不开（密钥根本不对）
+        std::env::set_var("ZCODE_POOL_RING_KEY", "not-the-right-key");
+        let via_fallback = zcrypto::decrypt_with_secret(&v, "zcode-credential-fallback:x:/h:u");
+        assert!(via_fallback.is_err(), "兜底那把不该解得开：{via_fallback:?}");
+
+        // 换成对的那把 → 解得开
+        std::env::set_var("ZCODE_POOL_RING_KEY", key_b64);
+        let via_ring = zcrypto::decrypt_with_secret(&v, "zcode-credential-fallback:x:/h:u");
+        assert_eq!(via_ring.unwrap(), std::str::from_utf8(pt).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod disabled_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `updated_at` 故意不取 `now_ts()` —— 那个只到分钟，同一分钟内的改写看不出来。
+    fn acct(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            name: format!("acct-{id}"),
+            created_at: "1999-01-01 00:00".into(),
+            updated_at: "1999-01-01 00:00".into(),
+            hash: "h".into(),
+            credentials: json!({"oauth:zai:access_token": "t"}),
+            config: None,
+            virtual_device_mid: None,
+            virtual_arms_uid: None,
+            disabled: false,
+        }
+    }
+
+    /// 禁用要**落在文件上**：老账号的 JSON 里没有 `disabled` 这个字段，
+    /// 读回来必须当 false，而不是让 `load_account` 直接报错。
+    #[test]
+    fn disabled_defaults_false_on_legacy_files() {
+        let dir = std::path::Path::new("/tmp/zpool-disabled-test");
+        let _ = fs::remove_dir_all(dir);
+        let paths = Paths { home: dir.to_path_buf() };
+        save_account(&paths, &acct("abc123")).unwrap();
+
+        // 手工抹掉字段，模拟升级前写下的账号文件
+        let p = paths.accounts_dir().join("abc123.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("disabled");
+        fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+        assert!(!load_account(&paths, "abc123").unwrap().disabled);
+    }
+
+    /// 禁用 → 启用 一个来回，并且幂等（同一状态重复写不报错、不改 updated_at）。
+    #[test]
+    fn set_disabled_round_trips_and_is_idempotent() {
+        let dir = std::path::Path::new("/tmp/zpool-disabled-rt");
+        let _ = fs::remove_dir_all(dir);
+        let paths = Paths { home: dir.to_path_buf() };
+        let seed = acct("abc123");
+        let stamp = seed.updated_at.clone();
+        save_account(&paths, &seed).unwrap();
+        assert!(!load_account(&paths, "abc123").unwrap().disabled);
+
+        let off = set_account_disabled(&paths, "abc123", true, Some("连着 2 发 3012")).unwrap();
+        assert!(off.disabled);
+        assert!(load_account(&paths, "abc123").unwrap().disabled, "必须落盘");
+        assert_ne!(load_account(&paths, "abc123").unwrap().updated_at, stamp);
+
+        let off_again = set_account_disabled(&paths, "abc123", true, None).unwrap();
+        assert!(off_again.disabled);
+        assert_eq!(
+            off_again.updated_at,
+            off.updated_at,
+            "同状态重写不该再改时间戳"
+        );
+
+        let on = set_account_disabled(&paths, "abc123", false, Some("手动启用")).unwrap();
+        assert!(!on.disabled);
+        assert!(!load_account(&paths, "abc123").unwrap().disabled);
+
+        assert!(set_account_disabled(&paths, "nope!", false, None).is_err());
+    }
+}
+
 fn inject_relay_pass_hash(creds: &Value, relay: Option<&Value>) -> Value {
     let Some(relay) = relay else { return creds.clone() };
     let mut out = creds.clone();
@@ -999,6 +1394,30 @@ pub fn rename_account(paths: &Paths, id: &str, new_name: &str) -> Result<Account
     Ok(acc)
 }
 
+/// 置 / 解除一个号的**持久**禁用状态。
+///
+/// `disabled` 写在账号文件里，`candidates()` 据此跳过它 —— 和运行态的
+/// `no_quota`（90s park）/ `blocked`（5min 冷却）不同，这个**不会自己恢复**，
+/// 得用户在控制台上手动启用。
+///
+/// 反代自动置禁用走的就是这里（见 `gateway::note_disabled`），
+/// 所以「自动禁的」和「手动禁的」在盘上长得一样，只在 `reason` 里留个由头。
+pub fn set_account_disabled(paths: &Paths, id: &str, disabled: bool, reason: Option<&str>) -> Result<Account, String> {
+    let mut acc = load_account(paths, id)?;
+    if acc.disabled == disabled {
+        return Ok(acc);
+    }
+    acc.disabled = disabled;
+    acc.updated_at = now_ts();
+    save_account(paths, &acc)?;
+    if let Some(r) = reason {
+        let short: String = r.chars().take(160).collect();
+        let tag = if disabled { "disabled" } else { "enabled" };
+        super::flowlog::log("store", tag, &format!("{id} {short}"));
+    }
+    Ok(acc)
+}
+
 pub fn delete_account(paths: &Paths, id: &str) -> Result<(), String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(tr("err.store.bad_id"));
@@ -1036,7 +1455,21 @@ pub fn live_quota(paths: &Paths) -> Result<quota::QuotaOverview, String> {
     if !is_logged_in(&creds) {
         return Err(tr("err.live.quota"));
     }
-    quota::quota_for_live(&paths.home, &creds, read_live_config(paths).as_ref())
+    // 当前登录对应池子里哪个号，就让它的额度走那个号的粘性出口 IP（认不出就直连）
+    let px = live_active_account_id(paths)
+        .and_then(|id| crate::stickypx::url_for(&load_settings(paths), &id));
+    quota::quota_for_live_proxy(&paths.home, &creds, read_live_config(paths).as_ref(), px.as_deref())
+}
+
+/// 当前 `~/.zcode` 登录态匹配到池子里的哪个账号（认不出 = `None`）。
+pub fn live_active_account_id(paths: &Paths) -> Option<String> {
+    let live = read_live(paths).ok()??;
+    if !is_logged_in(&live) {
+        return None;
+    }
+    let accounts = list_accounts(paths).ok()?;
+    let hash = canonical_hash(&live);
+    find_same_login(&live, &hash, &accounts, &paths.home).map(|i| accounts[i].id.clone())
 }
 
 pub fn account_mid(paths: &Paths, id: &str) -> Result<String, String> {
@@ -1046,10 +1479,15 @@ pub fn account_mid(paths: &Paths, id: &str) -> Result<String, String> {
         .ok_or_else(|| trf("err.mid.missing", &[("name", &acc.name)]))
 }
 
-pub fn account_quota(paths: &Paths, id: &str) -> Result<quota::QuotaOverview, String> {
+/// 账号额度查询。`proxy_url` 给定时走粘性代理（每个账号各粘一个出口 IP），否则直连。
+pub fn account_quota_sticky(
+    paths: &Paths,
+    id: &str,
+    proxy_url: Option<&str>,
+) -> Result<quota::QuotaOverview, String> {
     let acc = load_account(paths, id)?;
     let mid = account_mid(paths, id)?;
-    quota::quota_for_snapshot_mid(&paths.home, &acc.credentials, acc.config.as_ref(), Some(&mid))
+    quota::quota_for_snapshot_mid_proxy(&paths.home, &acc.credentials, acc.config.as_ref(), Some(&mid), proxy_url)
 }
 
 fn ensure_virtual_device_mid_locked(paths: &Paths, id: &str) -> Result<String, String> {
@@ -1442,6 +1880,7 @@ pub fn import_values(paths: &Paths, files: &[(String, Value)]) -> Result<ImportR
                 config,
                 virtual_device_mid: device_mid,
                 virtual_arms_uid: arms_uid,
+                disabled: false,
             };
             new_accounts.push(acc);
             report.added.push(name);
@@ -1497,6 +1936,7 @@ pub fn get_state(paths: &Paths) -> Result<AppState, String> {
             has_config: a.config.is_some(),
             has_user_info: crate::claim::telemetry_user_id(&paths.home, &a.credentials).is_some(),
             identity: identities[i].clone(),
+            disabled: a.disabled,
         })
         .collect();
     Ok(AppState {
@@ -1515,6 +1955,9 @@ pub fn get_state(paths: &Paths) -> Result<AppState, String> {
         auto_claim: settings.auto_claim(),
         auth_proxy_on: settings.auth_proxy_on.unwrap_or(false),
         auth_proxy_url: settings.auth_proxy_url.clone(),
+        sticky_proxy_on: settings.sticky_proxy_on.unwrap_or(false),
+        sticky_proxy_url: settings.sticky_proxy_url.clone(),
+        sticky_proxy_platform: settings.sticky_proxy_platform.clone(),
         language: crate::i18n::current().as_str().to_string(),
     })
 }

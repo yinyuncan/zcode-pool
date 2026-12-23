@@ -120,10 +120,29 @@ fn decrypt_credential(v: &str, secret: &str) -> Option<String> {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    agent_sticky(None)
+}
+
+/// 粘性代理开时，该账号（`account_id`）的领取请求走自己专属的出口 IP；
+/// 关时维持原来的直连。
+fn agent_sticky(sticky: Option<&ureq::Proxy>) -> ureq::Agent {
+    let mut ab = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(CLAIM_TIMEOUT_SECS))
-        .build()
+        .timeout(Duration::from_secs(CLAIM_TIMEOUT_SECS));
+    if let Some(px) = sticky {
+        // 粘性（Resin）冷隧道 15~70s：连接超时放大到 90s、总超时给足，否则首次领取必挂
+        ab = ab
+            .timeout_connect(Duration::from_secs(90))
+            .timeout(Duration::from_secs(240))
+            .proxy(px.clone());
+    }
+    ab.build()
+}
+
+/// 按账号取粘性代理（读当前设置）。未启用/字段不全 = `None`。
+pub fn sticky_agent(paths: &crate::store::Paths, account_id: &str) -> Option<ureq::Proxy> {
+    let s = crate::store::load_settings(paths);
+    crate::stickypx::proxy_for(&s, account_id)
 }
 
 pub const EVENT_REPORT_URL: &str = "https://zcode.z.ai/api/v1/event/report";
@@ -187,11 +206,18 @@ fn device_os_category() -> &'static str {
     }
 }
 
-pub fn report_activation_events(user_id: &str, device_mid: &str) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new()
+pub fn report_activation_events(user_id: &str, device_mid: &str, sticky: Option<&ureq::Proxy>) -> Result<(), String> {
+    let mut ab = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(ACTIVATION_TIMEOUT_SECS))
-        .build();
+        .timeout(Duration::from_secs(ACTIVATION_TIMEOUT_SECS));
+    if let Some(px) = sticky {
+        // 粘性（Resin）冷隧道慢：放大超时；事件上报非关键，超时失败也只是 warn
+        ab = ab
+            .timeout_connect(Duration::from_secs(90))
+            .timeout(Duration::from_secs(240))
+            .proxy(px.clone());
+    }
+    let agent = ab.build();
     for (i, element) in ACTIVATION_EVENTS.iter().enumerate() {
         let critical = i == 0;
         let body = activation_event_body(
@@ -242,6 +268,7 @@ pub fn preview_plans(
     creds: &Value,
     config: Option<&Value>,
     device_mid: Option<String>,
+    sticky: Option<&ureq::Proxy>,
 ) -> Result<Vec<ClaimPlan>, String> {
     let secret = zcrypto::default_secret(home);
     let token = claim_token(creds, config, &secret)?;
@@ -250,7 +277,7 @@ pub fn preview_plans(
         quota::zcode_app_version(),
         quota::client_platform()
     );
-    preview_once(&url, &token, device_mid)
+    preview_once(&url, &token, device_mid, sticky)
 }
 
 fn http_err(prefix: &str, e: ureq::Error) -> String {
@@ -267,8 +294,8 @@ fn http_err(prefix: &str, e: ureq::Error) -> String {
     format!("{prefix} {e}")
 }
 
-fn preview_once(url: &str, token: &str, mid: Option<String>) -> Result<Vec<ClaimPlan>, String> {
-    let mut req = agent().get(url);
+fn preview_once(url: &str, token: &str, mid: Option<String>, sticky: Option<&ureq::Proxy>) -> Result<Vec<ClaimPlan>, String> {
+    let mut req = agent_sticky(sticky).get(url);
     for (k, v) in quota::zai_billing_headers_with_mid(token, mid) {
         req = req.set(&k, &v);
     }
@@ -300,13 +327,14 @@ pub fn submit_claim(
     captcha_param: &str,
     captcha_region: Option<&str>,
     device_mid: Option<String>,
+    sticky: Option<&ureq::Proxy>,
 ) -> Result<Value, ClaimError> {
     if captcha_param.trim().is_empty() {
         return Err(crate::i18n::tr("err.claim.no_captcha").into());
     }
     let secret = zcrypto::default_secret(home);
     let token = claim_token(creds, config, &secret)?;
-    let mut req = agent().post(BILLING_CLAIM_URL);
+    let mut req = agent_sticky(sticky).post(BILLING_CLAIM_URL);
     for (k, v) in quota::zai_billing_headers_with_mid(&token, device_mid) {
         req = req.set(&k, &v);
     }

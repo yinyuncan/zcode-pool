@@ -89,6 +89,40 @@ pub fn find<'a>(accounts: &'a [MailAccount], email: &str) -> Option<&'a MailAcco
     accounts.iter().find(|a| a.email.to_ascii_lowercase() == e)
 }
 
+/// 就地把命中的号改回「未验证」，返回改了几个。
+///
+/// 从 `pool_reset_many` 里抽出来是为了能单测 —— 那个命令要 `AppHandle` +
+/// `store_guard`，宏包着测不了。
+///
+/// - `emails` 非空：**点名**重置，`statuses` 不参与（哪怕已验证的也重置）。
+/// - `emails` 为空：按 `statuses` 筛；`statuses` 也空 = 除 `verified` 外全重置
+///   （已验证的是真号，重置了会被当成新号再注册一遍）。
+pub fn reset_pick(accounts: &mut [MailAccount], emails: &[String], statuses: &[String]) -> usize {
+    let by_email: Vec<String> = emails.iter().map(|e| e.trim().to_ascii_lowercase()).collect();
+    let mut reset = 0usize;
+    for a in accounts.iter_mut() {
+        let hit = if by_email.is_empty() {
+            if a.status == STATUS_VERIFIED {
+                false
+            } else if statuses.is_empty() {
+                true
+            } else {
+                statuses.iter().any(|s| s == &a.status)
+            }
+        } else {
+            by_email.iter().any(|e| *e == a.email.trim().to_ascii_lowercase())
+        };
+        if !hit {
+            continue;
+        }
+        a.status = STATUS_NEW.to_string();
+        a.verified_at = None;
+        a.note = None;
+        reset += 1;
+    }
+    reset
+}
+
 pub fn set_status(root: &Path, email: &str, status: &str, note: Option<String>) -> Result<(), String> {
     let mut accounts = load(root);
     if let Some(a) = find_mut(&mut accounts, email) {
@@ -188,6 +222,55 @@ mod tests {
         assert_eq!(v[0].0, "a@b.com");
         assert_eq!(v[1].0, "foo@bar.com");
         assert_eq!(v[1].1, "");
+    }
+
+    /// 重置逻辑本身（`pool_reset_many` 的那段筛选）。
+    ///
+    /// 抽成自由函数是为了能测 —— 它原本埋在 `#[tauri::command]` 里，
+    /// 而那个宏要 `AppHandle` / `store_guard`，单测起不来。
+    #[test]
+    fn reset_picks_the_right_statuses() {
+        let mk = |email: &str, status: &str| MailAccount {
+            email: email.into(),
+            password: "p".into(),
+            client_id: String::new(),
+            refresh_token: String::new(),
+            status: status.into(),
+            verified_at: Some("2026-12-20 10:00".into()),
+            note: Some("旧备注".into()),
+            created_at: String::new(),
+        };
+        let mut acc = vec![
+            mk("a@b.com", STATUS_NEW),
+            mk("b@b.com", STATUS_FAILED),
+            mk("c@b.com", STATUS_INVALID),
+            mk("d@b.com", STATUS_VERIFIED),
+        ];
+
+        // 按状态筛：failed + invalid，verified 不动
+        let n = reset_pick(&mut acc, &[], &["failed".into(), "invalid".into()]);
+        assert_eq!(n, 2);
+        assert_eq!(acc[1].status, STATUS_NEW);
+        assert_eq!(acc[2].status, STATUS_NEW);
+        assert_eq!(acc[0].status, STATUS_NEW, "本来就是 new 的也重写一遍，无所谓");
+        assert_eq!(acc[3].status, STATUS_VERIFIED, "已验证的不能被重置");
+        assert!(acc[1].verified_at.is_none(), "重置要清掉验证时间");
+        assert!(acc[1].note.is_none(), "重置要清掉旧备注");
+
+        // statuses 为空 = 除 verified 外全重置
+        let mut acc2 = vec![mk("a@b.com", STATUS_NEW), mk("b@b.com", STATUS_FAILED), mk("d@b.com", STATUS_VERIFIED)];
+        assert_eq!(reset_pick(&mut acc2, &[], &[]), 2);
+        assert_eq!(acc2[2].status, STATUS_VERIFIED);
+
+        // 按邮箱筛：无视状态，点名重置（含已验证的）
+        let mut acc3 = vec![mk("a@b.com", STATUS_NEW), mk("b@b.com", STATUS_FAILED), mk("d@b.com", STATUS_VERIFIED)];
+        assert_eq!(reset_pick(&mut acc3, &["D@b.com".into()], &["failed".into()]), 1);
+        assert_eq!(acc3[2].status, STATUS_NEW, "点名就该重置，哪怕已验证");
+        assert_eq!(acc3[1].status, STATUS_FAILED, "emails 非空时 statuses 不参与");
+
+        // 一个都没命中
+        let mut acc4 = vec![mk("a@b.com", STATUS_VERIFIED)];
+        assert_eq!(reset_pick(&mut acc4, &[], &["failed".into()]), 0);
     }
 
     #[test]

@@ -13,7 +13,25 @@ const SWITCH_STATUS: [u16; 4] = [401, 402, 403, 429];
 const MAX_TRIES: usize = 4;
 const QUOTA_TTL_MS: u64 = 5 * 60 * 1000;
 
-const NO_QUOTA_TTL_MS: u64 = 5 * 60 * 1000;
+/// 连着几发 3012 就把号**落盘禁用**。
+///
+/// `PARK_TTL_MS` 的 90 秒窗口只挡「这一发」，窗口一过 sticky 又可能选中同一个坏号，
+/// 于是每隔 90 秒就再撞一次。2026-12-20 早上全池 12 个号一起 3012，
+/// 客户端每一发都要白跑 4 个号才拿到 502 —— 禁用是让它别再来回试。
+///
+/// 取 2 而不是 1：3012 也可能是上游那一侧的临时风控（2026-12-18 就见过 byxjsy /
+/// ddoggr 在别的号都好的时候单独 3012）。一发就禁太容易误伤，
+/// 而**两个不同号各撞一次**才真的说明问题在号上。
+const DISABLE_AFTER: u32 = 2;
+
+/// 3012 / 空信封的「停号」窗口 —— 「这个号 × 这个模型」暂时别碰。
+///
+/// 比 `RATE_TTL_MS` 短：这两种都是**这一发**没走到模型，不是限流，
+/// 没必要压满 5 分钟。窗口一过自动再试 —— 3012 也可能是上游那一侧的临时风控。
+///
+/// `no_quota` 里存的是**绝对到期时刻**（不是「记了一笔的时间」），
+/// 所有读它的地方都跟 `now_ms()` 直接比大小。
+const PARK_TTL_MS: u64 = 90 * 1000;
 
 const RATE_TTL_MS: u64 = 5 * 60 * 1000;
 
@@ -24,7 +42,60 @@ pub const POLICY_PINNED: &str = "pinned";
 pub const MODEL_AUTO: &str = "auto";
 pub const MODEL_PINNED: &str = "pinned";
 
-pub const EXTERNAL_MODELS: [&str; 2] = ["GLM-5.3-Flash", "GLM-5.3"];
+/// 空队列时给客户端一句能行动的话。
+///
+/// 只说「号池里没有可用的号」的话，用户分不清该去控制台启用、该等额度刷新、
+/// 还是策略钉错了 —— 2026-12-21 那次全池 3012 就是两种死法叠在一起。
+fn empty_reason(
+    all: &[store::Account],
+    model: &str,
+    n_disabled: usize,
+    n_no_quota: usize,
+    gw: &Gateway,
+) -> String {
+    if all.is_empty() {
+        return "号池是空的（一个号都没存）".into();
+    }
+    let mut parts: Vec<String> = vec![];
+    if n_disabled == all.len() {
+        parts.push(format!("{n_disabled} 个全被禁用（控制台手动启用）"));
+    } else if n_disabled > 0 {
+        parts.push(format!("{n_disabled} 个已禁用"));
+    }
+    if n_no_quota > 0 {
+        parts.push(format!("{n_no_quota} 个没有 {model} 的额度"));
+    }
+    if parts.is_empty() {
+        // 有额度、没禁用，却还是空 → park / 冷却 / 钉住没匹配上
+        if let Some(p) = gw.pinned_id() {
+            return format!(
+                "策略钉在 {p}，但它没有 {model} 的额度（或被临时停了）"
+            );
+        }
+        return format!("{} 个号都被临时停了（额度窗口 / 冷却），等一会儿再试", all.len());
+    }
+    format!("号池里没有可用于 {model} 的号：{}", parts.join("，"))
+}
+
+/// 对外接口的模型名单 —— **兜底用**，能用就尽量走 `external_models()`
+/// （从额度里现读）。写死在这里的名单会过期：上游把 5.3 换成 5.4 之后，
+/// 这里还留着 `GLM-5.3`，于是 `/v1/models` 报一个叫 `GLM-5.3` 的模型，
+/// 而它其实被 `model_eq` 的 contains 匹配路由到了 Flash（`up=glm-5.3-flash`）。
+///
+/// 只在**额度还没探到**（冷启动、池子空）时用来兜底。
+pub const EXTERNAL_MODELS_FALLBACK: [&str; 2] = ["GLM-5.3-Flash", "GLM-5.4"];
+
+/// 对外可用的模型名单：优先用额度里实际报出来的名字。
+///
+/// 额度是客户端/上游按号报的，比写死的常量靠谱 —— 换模型不用改代码重新编译。
+/// 探不到额度时退回 `EXTERNAL_MODELS_FALLBACK`。
+fn external_models(g: &Inner) -> Vec<String> {
+    let seen = models_seen(&g.quota);
+    if seen.is_empty() {
+        return EXTERNAL_MODELS_FALLBACK.iter().map(|s| s.to_string()).collect();
+    }
+    seen
+}
 
 const MINT_PAGE: &str = include_str!("../assets/mint.html");
 
@@ -32,21 +103,23 @@ const CHAT_PAGE: &str = include_str!("../assets/chat.html");
 
 const PROXY_PAGE: &str = include_str!("../assets/proxy.html");
 
-const CLIENT_HEADERS: [(&str, &str); 17] = [
+const CLIENT_HEADERS: [(&str, &str); 19] = [
     ("anthropic-version", "2023-06-01"),
     ("content-type", "application/json"),
     ("http-referer", "https://zcode.z.ai"),
     ("user-agent", "@UA@"),
     ("x-client-language", "zh-CN"),
-    ("x-client-timezone", "Asia/Shanghai"),
-    ("x-os-category", "windows"),
-    ("x-os-version", "10.0.26200"),
-    ("x-platform", "win32-x64"),
+    ("x-client-timezone", "@CLIENT_TZ@"),
+    ("x-os-category", "@OS_CATEGORY@"),
+    ("x-os-version", "@OS_VERSION@"),
+    ("x-platform", "@PLATFORM@"),
     ("x-release-channel", "production"),
     ("x-title", "Z Code@electron"),
     ("x-zcode-agent", "glm"),
     ("x-zcode-app-version", "@VER@"),
     ("x-zcode-session-type", "main"),
+    ("x-zcode-query-source", "main_turn"),
+    ("x-device-mid", "@DEV@"),
     ("accept", "*/*"),
     ("accept-language", "*"),
     ("sec-fetch-mode", "cors"),
@@ -54,17 +127,59 @@ const CLIENT_HEADERS: [(&str, &str); 17] = [
 
 const CAPTCHA_REGION: &str = "cn";
 
-/// 请求头里的版本号是**客户端版本**（上游会看）。
-/// 以前这里是写死的 `3.14.3` —— 客户端一升到 3.14.4，上游就把我们当旧版本挡了。
-/// 现在统一从 `quota::zcode_app_version()` 取（它先查注册表，查不到用常量兜底）。
+/// 模型请求自称的客户端版本。
+///
+/// 跟随本机装的 ZCode（`zcode_app_version()`）；装不到时才退到常量兜底。
+/// **不要**为了绕 3012 把它钉回旧版本 —— 2026-12-18 实测 ≤4.0.0 那一侧上游是
+/// 静默丢弃（200 + 64 字节空信封），比 3012 更难查。理由见
+/// `quota::RELAY_CLIENT_VERSION`。
+fn relay_client_version() -> String {
+    let v = crate::quota::zcode_app_version();
+    if v.trim().is_empty() {
+        crate::quota::RELAY_CLIENT_VERSION.to_string()
+    } else {
+        v
+    }
+}
+
+/// 反代转发时用的客户端指纹头。
+///
+/// 版本号取 `relay_client_version()`（本机装的客户端）—— 模型路由**认的就是
+/// 当前客户端版本**，自称 3.18.2 会被上游静默丢弃（HTTP 200 + 64 字节空信封，
+/// 不是 Message）。理由与实测表见 `quota::RELAY_CLIENT_VERSION`。
+/// 其余按平台现取：`x-os-category` / `x-platform` 之前写死成 windows，
+/// 在 macOS 上跑就等于每发都自称 Windows 客户端。
 fn client_headers() -> Vec<(&'static str, String)> {
-    let ver = crate::quota::zcode_app_version();
+    let ver = relay_client_version();
+    let tz = crate::quota::client_timezone();
+    let os = std::env::consts::OS.to_string();
+    let os_ver = crate::quota::os_version().unwrap_or_default();
+    let platform = crate::quota::client_platform();
+    let dev = crate::quota::device_mid().unwrap_or_default();
+    headers_for(&ver, &tz, &os, &os_ver, &platform, &dev)
+}
+
+/// 指纹头的实际拼装。单独拆出来是为了能在测试里直接给版本号和 os，
+/// 不用去动本机装的 ZCode。
+fn headers_for(
+    ver: &str,
+    tz: &str,
+    os: &str,
+    os_ver: &str,
+    platform: &str,
+    dev: &str,
+) -> Vec<(&'static str, String)> {
     CLIENT_HEADERS
         .iter()
         .map(|(k, v)| {
             let v = match *v {
                 "@UA@" => format!("ZCode/{ver} ai-sdk/provider-utils/4.0.27 runtime/node.js/24"),
-                "@VER@" => ver.clone(),
+                "@VER@" => ver.to_string(),
+                "@CLIENT_TZ@" => tz.to_string(),
+                "@OS_CATEGORY@" => os.to_string(),
+                "@OS_VERSION@" => os_ver.to_string(),
+                "@PLATFORM@" => platform.to_string(),
+                "@DEV@" => dev.to_string(),
                 other => other.to_string(),
             };
             (*k, v)
@@ -191,6 +306,10 @@ struct Inner {
 
     /// 反代出站的代理（空 = 直连）。见 `Settings::relay_proxy`
     relay_proxy: Option<String>,
+
+    /// 粘性代理（Resin）：开启时账号相关请求按 `{平台}.{账号id}` 各走各的出口 IP。
+    /// 见 `Settings::sticky_proxy_*` 与 `crate::stickypx`。
+    sticky_px: Option<crate::stickypx::Cfg>,
     quota_total: usize,
     last_failed: Vec<String>,
 
@@ -228,6 +347,14 @@ struct Inner {
     no_quota: HashMap<(String, String), u64>,
 
     blocked: HashMap<String, u64>,
+
+    /// 「这个号连着几发 3012 了」—— 到 `DISABLE_AFTER` 就落盘禁用。
+    /// 只在一次请求的轮转里累加，成功一次就清零。
+    ///
+    /// 和 `no_quota` / `blocked` 的区别：那两个是**运行态**、到期自动恢复；
+    /// 这个是**持久**的，写在账号文件的 `disabled` 上，得手动启用。
+    /// 所以门槛要给得保守 —— 见 `DISABLE_AFTER`。
+    disable_streak: HashMap<String, u32>,
 }
 
 #[derive(Clone, Default)]
@@ -298,7 +425,8 @@ impl Gateway {
                 }
             }
             for ((id, _), t) in g.no_quota.iter() {
-                if now.saturating_sub(*t) < NO_QUOTA_TTL_MS {
+                // 同上：绝对到期时刻。
+                if *t > now {
                     m.insert(id.clone(), json!("用尽"));
                 }
             }
@@ -324,7 +452,7 @@ impl Gateway {
             "external": g.external,
             "served": g.served,
             "switched": g.switched,
-            "models": EXTERNAL_MODELS,
+            "models": models_seen(&g.quota),
             "mint": mint_stats(&g),
             "routed": routed,
             "routing": routing,
@@ -335,6 +463,8 @@ impl Gateway {
                 "name": a.name,
                 "health": g.health.get(&a.id).map(|h| h.json()),
                 "frozen": frozen.get(&a.id),
+                // 持久禁用状态。反代自动禁的和手动禁的都在这。
+                "disabled": a.disabled,
             })).collect::<Vec<_>>(),
             "bytes": g.bytes_out,
             "tokens": g.tokens_sum,
@@ -348,6 +478,11 @@ impl Gateway {
             // 反代对外冒充的 ZCode 客户端版本（从安装的 exe 里读，读不到才用兜底常量）
             "zcodeVersion": crate::quota::zcode_app_version(),
             "relayProxy": g.relay_proxy,
+            "sticky": g.sticky_px.as_ref().map(|c| json!({
+                "on": true,
+                "url": c.base,
+                "platform": c.platform,
+            })),
             "bind": g.bind,
             "keys": g.keys,
             "modelMap": g.model_map,
@@ -411,7 +546,7 @@ impl Gateway {
             "modelPinned": g.model_pinned,
             "models": models_seen(&g.quota),
             "external": g.external,
-            "externalModels": EXTERNAL_MODELS,
+            "externalModels": external_models(&g),
             "mint": mint_stats(&g),
         })
     }
@@ -493,12 +628,78 @@ impl Gateway {
         Ok(())
     }
 
+    /// 3012 记一笔。到 `DISABLE_AFTER` 就落盘禁用这个号。
+    ///
+    /// 返回 `(第几发, 是否**刚好**在这次触发禁用)` —— 调用方用后者写日志，
+    /// 用前者在日志里留个「连击数」。
+    /// `paths` 只在这次真要落盘时才碰文件系统。
+    fn note_3012(&self, paths: &Paths, id: &str, name: &str, model: &str) -> (u32, bool) {
+        let n = {
+            let mut g = self.inner.lock().unwrap();
+            let cur = g.disable_streak.get(id).copied().unwrap_or(0) + 1;
+            g.disable_streak.insert(id.to_string(), cur);
+            cur
+        };
+        if n < DISABLE_AFTER {
+            return (n, false);
+        }
+        let _g = crate::store_guard();
+        match store::set_account_disabled(paths, id, true, Some(&format!("{name} 连着 {n} 发 3012（{model}）"))) {
+            Ok(_) => {
+                crate::flowlog::log(
+                    "relay",
+                    "disabled",
+                    &format!("{name} 连着 {n} 发 3012（{model}）→ 落盘禁用，手动启用才会回来"),
+                );
+                (n, true)
+            }
+            Err(e) => {
+                crate::flowlog::log("relay", "disable-fail", &format!("{name}：{e}"));
+                (n, false)
+            }
+        }
+    }
+
+    /// 成功一次就把 3012 计数清零。
+    fn note_ok(&self, id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.disable_streak.get(id).copied().unwrap_or(0) != 0 {
+            g.disable_streak.remove(id);
+        }
+    }
+
     fn mark_blocked(&self, id: &str, ms: u64) {
         let mut g = self.inner.lock().unwrap();
         let now = now_ms();
         g.blocked.retain(|_, t| *t > now);
         let cur = g.blocked.get(id).copied().unwrap_or(0);
         g.blocked.insert(id.to_string(), cur.max(now + ms));
+    }
+
+    /// 停掉「这个号 × 这个模型」一个窗口。`candidates()` 读 `no_quota` 时会跳过。
+    ///
+    /// 和 `mark_blocked`（整号 5 分钟）分开：3012 / 空信封都是**按号按模型**的，
+    /// 同一个号换别的模型可能完全正常，不该整个号一起冷却。
+    fn mark_model_park(&self, id: &str, model: &str, ms: u64) {
+        let mut g = self.inner.lock().unwrap();
+        let now = now_ms();
+        let key = (id.to_string(), model_key(model));
+        g.no_quota.retain(|(_, m), t| m != &key.1 || *t > now);
+        let cur = g.no_quota.get(&key).copied().unwrap_or(0);
+        g.no_quota.insert(key, cur.max(now + ms));
+    }
+
+    /// 这个账号的粘性代理（未开 = `None`，调用方按现状直连/`relay_proxy` 走）。
+    /// 身份用稳定的账号 UUID，账号改名不影响出口 IP 锚定。
+    pub fn sticky_for(&self, account_id: &str) -> Option<ureq::Proxy> {
+        let px = self.inner.lock().unwrap().sticky_px.clone()?;
+        px.agent_proxy(account_id)
+    }
+
+    /// 这个账号的粘性代理 URL（给 `quota` 里 `Option<&str>` 参数的调用点用；未开 = `None`）。
+    fn sticky_url_for(&self, account_id: &str) -> Option<String> {
+        let c = self.inner.lock().unwrap().sticky_px.clone()?;
+        Some(c.plain_url(account_id))
     }
 
     fn probe_one(&self, paths: &Paths, id: &str) -> Result<u64, String> {
@@ -510,7 +711,8 @@ impl Gateway {
         }
         let mid = store::account_mid(paths, id).ok();
         let t0 = now_ms();
-        let r = crate::quota::query_quota_mid(&tokens, mid.as_deref());
+        let px = self.sticky_url_for(id);
+        let r = crate::quota::query_quota_mid_proxy(&tokens, mid.as_deref(), px.as_deref());
         let ms = now_ms().saturating_sub(t0);
         let out = r.map(|_| ms).map_err(|e| e.chars().take(120).collect::<String>());
         let now = now_ms();
@@ -588,6 +790,7 @@ impl Gateway {
 
     pub fn restore_persisted(&self, paths: &Paths) {
         let st = store::load_settings(paths);
+        let sticky_px = crate::stickypx::Cfg::from_settings(&st);
 
         let cached = read_quota_cache(paths);
         let mut g = self.inner.lock().unwrap();
@@ -609,6 +812,7 @@ impl Gateway {
             g.model_pinned = Some(p).filter(|x| !x.trim().is_empty());
         }
         g.relay_proxy = st.relay_proxy.filter(|x| !x.trim().is_empty());
+        g.sticky_px = sticky_px;
         if !cached.0.is_empty() {
             for (id, (at, ov)) in cached.0 {
                 g.quota.insert(id, (at, ov));
@@ -742,11 +946,23 @@ impl Gateway {
         let before = g.no_quota.len() + g.blocked.len();
         g.no_quota.retain(|(a, _), _| a != id);
         g.blocked.remove(id);
+        g.disable_streak.remove(id);
+        if g.sticky.as_deref() == Some(id) {
+            g.sticky = None;
+        }
         let n = before - (g.no_quota.len() + g.blocked.len());
         if let Some(h) = g.health.get_mut(id) {
             h.streak = 0;
         }
         n
+    }
+
+    /// 禁用 / 启用一个号时清掉它在运行态里的痕迹，让落盘的改动立刻生效。
+    ///
+    /// 不清的话：被禁的号可能还占着 sticky（控制台状态里它仍像是最优先的），
+    /// 或者身上还挂着 park / 冷却 —— 手动启用后这些残留会挡住它。
+    pub fn clear_account_state(&self, id: &str) {
+        self.unfreeze(id);
     }
 
     pub fn set_external(&self, on: bool) {
@@ -839,6 +1055,11 @@ impl Gateway {
                 return Err(crate::i18n::tr("err.gw.already_running"));
             }
         }
+
+        // `flowlog::init` 只在 Tauri 的 `.setup()` 里调过一次；裸跑 `--port` 的二进制
+        // 进不到那里，于是 `LOG_PATH` 一直是 None，`flowlog::log` 全部静默丢弃。
+        // 这里补一次（幂等：`init` 用 `OnceLock`，重复调只第一次生效）。
+        crate::flowlog::init(&paths.store_dir());
 
         let server = tiny_http::Server::http(("0.0.0.0", port))
             .map_err(|e| crate::i18n::trf("err.gw.bind", &[("e", &e.to_string())]))?;
@@ -967,7 +1188,8 @@ impl Gateway {
             let mut got = None;
             let mut last = String::new();
             for attempt in 0..4u64 {
-                match store::account_quota(paths, id) {
+                let px = self.sticky_url_for(id);
+                match store::account_quota_sticky(paths, id, px.as_deref()) {
                     Ok(ov) => {
                         got = Some(ov);
                         break;
@@ -1007,6 +1229,26 @@ impl Gateway {
         Ok(n)
     }
 
+    /// 这个号在运行态里有没有**这个模型的**额度。
+    ///
+    /// 给 `empty_reason` 用：空队列时要能说清是「被禁了」还是「没额度」。
+    /// 注意这里只看额度**有没有报出来**，不看剩余额 —— `candidates()` 还要求
+    /// `remaining > 0`，但零额度和「压根没探到」在控制台里得分开说。
+    fn has_quota_for(&self, model: &str, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        let Some((_, ov)) = g.quota.get(id) else { return false };
+        let mk = model_key(model);
+        ov.plans.iter().any(|p| {
+            p.items.iter().any(|it| model_key(&it.name) == mk)
+        }) || ov.items.iter().any(|it| model_key(&it.name) == mk)
+    }
+
+    /// 钉住的号 id（`pinned` 策略时）。给 `empty_reason` 区分「钉错了」和「都停了」。
+    fn pinned_id(&self) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        if g.policy == POLICY_PINNED { g.pinned.clone() } else { None }
+    }
+
     fn candidates(&self, paths: &Paths, model: &str) -> Vec<Candidate> {
         let accounts = store::list_accounts(paths).unwrap_or_default();
         let secret = crate::zcrypto::default_secret(&paths.home);
@@ -1014,6 +1256,9 @@ impl Gateway {
             let g = self.inner.lock().unwrap();
             (g.policy.clone(), g.pinned.clone())
         };
+        // 全都禁用了就当没禁：不然每个请求一次候选都不剩，直接 502，
+        // 用户从外面分不清「池子空了」和「号都坏了」。留一个可用的比留空好。
+        let all_disabled = !accounts.is_empty() && accounts.iter().all(|a| a.disabled);
         let mut list: Vec<Candidate> = vec![];
         let model_k = model_key(model);
         for acc in &accounts {
@@ -1021,10 +1266,18 @@ impl Gateway {
                 continue;
             }
 
+            // 持久禁用 —— 用户在控制台上禁的，或反代连着几发 3012 自动禁的。
+            // 和下面两个运行态窗口不同，这个不会自己恢复。`all_disabled` 时放宽
+            // （理由见上面那个变量）。
+            if acc.disabled && !all_disabled {
+                continue;
+            }
+
             {
                 let g = self.inner.lock().unwrap();
                 if let Some(t) = g.no_quota.get(&(acc.id.clone(), model_k.clone())) {
-                    if now_ms().saturating_sub(*t) < NO_QUOTA_TTL_MS {
+                    // 存的是**绝对到期时刻**（见 `mark_model_park`），所以和 `now_ms()` 比。
+                    if *t > now_ms() {
                         continue;
                     }
                 }
@@ -1684,22 +1937,11 @@ fn reply_json_masked(req: tiny_http::Request, code: u16, v: &Value, from_loopbac
     reply_json(req, code, &c)
 }
 
-fn system_blocks(paths: &Paths) -> Result<Vec<Value>, String> {
-    static B: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    if let Some(v) = B.get() {
-        return Ok(v.clone());
-    }
-    let v = crate::prompt::system_blocks(paths)?;
-    let _ = B.set(v.clone());
-    Ok(v)
-}
-
 fn external_body(
     raw: &[u8],
     mid: &str,
     model: &str,
     session: &str,
-    paths: &Paths,
 ) -> Result<Vec<u8>, (u16, String)> {
     let mut v: Value = serde_json::from_slice(raw)
         .map_err(|e| (400, format!("请求体必须是 UTF-8 编码的 JSON：{e}")))?;
@@ -1710,14 +1952,56 @@ fn external_body(
     obj.entry("max_tokens").or_insert(json!(8192));
 
     let caller = obj.get("system").cloned();
-    let mut blocks = system_blocks(paths).map_err(|e| (503, e))?;
-    match caller {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            blocks.push(json!({ "type": "text", "text": s }))
+    let mut blocks = crate::prompt::system_blocks();
+
+    // Upstream Start Plan accounts may reject requests whose `system` envelope
+    // shape differs from the official 3-block contract.
+    //
+    // Therefore, fold any caller-provided `system` text into the *third* block
+    // (output-style) instead of appending a 4th system block.
+    if let Some(c) = caller {
+        let caller_text = match c {
+            Value::String(s) => Some(s),
+            Value::Array(a) => {
+                let mut out: Vec<String> = vec![];
+                for item in a {
+                    if let Some(o) = item.as_object() {
+                        if o.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(t) = o.get("text").and_then(Value::as_str) {
+                                if !t.trim().is_empty() {
+                                    out.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if out.is_empty() { None } else { Some(out.join("\n\n")) }
+            }
+            _ => None,
+        };
+
+        if let Some(s) = caller_text {
+            let s = s.trim();
+            if !s.is_empty() {
+                if let Some(last) = blocks.last_mut() {
+                    if let Some(o) = last.as_object_mut() {
+                        // last is expected to be `{ type: "text", cache_control: {..}, text: ... }`
+                        if o.get("type").and_then(Value::as_str) == Some("text") {
+                            let cur = o.get("text").and_then(Value::as_str).unwrap_or("");
+                            let merged = format!("{}\n\n{}", cur.trim_end(), s);
+                            o.insert("text".into(), Value::String(merged));
+                        } else {
+                            // Shouldn't happen; fall back to appending to avoid silently dropping caller intent.
+                            blocks.push(json!({ "type": "text", "text": s }));
+                        }
+                    } else {
+                        blocks.push(json!({ "type": "text", "text": s }));
+                    }
+                }
+            }
         }
-        Some(Value::Array(a)) => blocks.extend(a.into_iter()),
-        _ => {}
     }
+
     obj.insert("system".into(), Value::Array(blocks));
 
     let uid = json!({
@@ -1748,7 +2032,9 @@ fn handle_external(
                                 "message": "对外接口没开 —— 到工具的「反代」页打开它" } }),
         );
     }
-    let mut model = body_model(body).unwrap_or_else(|| EXTERNAL_MODELS[0].to_string());
+    let known = external_models(&gw.inner.lock().unwrap());
+    let mut model = body_model(body)
+        .unwrap_or_else(|| known.first().cloned().unwrap_or_default());
 
     let client_model = model.clone();
     let (mmode, mpin) = {
@@ -1794,42 +2080,64 @@ fn handle_external(
         }
     };
     let target = format!("{UPSTREAM}{path}");
-    let proxy_url = gw.inner.lock().unwrap().relay_proxy.clone();
-    let mut ab = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(600));
-    if let Some(u) = proxy_url.as_deref() {
-        match ureq::Proxy::new(u) {
-            Ok(px) => ab = ab.proxy(px),
-            Err(e) => crate::flowlog::log("relay", "proxy-bad", &format!("{u}：{e} —— 这一发按直连走")),
+    let (proxy_url, sticky) = {
+        let g = gw.inner.lock().unwrap();
+        (g.relay_proxy.clone(), g.sticky_px.clone())
+    };
+    // 粘性开时**每个候选账号各自建 agent**（出口 IP 按号粘住）；关时维持现状：
+    // 全局 relay_proxy 或直连，整个请求共用一个 agent。
+    let mut default_agent: Option<ureq::Agent> = if sticky.is_none() {
+        let mut ab = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(600));
+        if let Some(u) = proxy_url.as_deref() {
+            match ureq::Proxy::new(u) {
+                Ok(px) => ab = ab.proxy(px),
+                Err(e) => crate::flowlog::log("relay", "proxy-bad", &format!("{u}：{e} —— 这一发按直连走")),
+            }
         }
-    }
-    let agent = ab.build();
+        Some(ab.build())
+    } else {
+        None
+    };
+
+    // 空队列时要能说出**为什么空**。四种原因用户该做的事完全不同：
+    //   全禁了     → 去控制台启用
+    //   没额度     → 等周期刷新或领新套餐
+    //   冻结/冷却   → 等一会儿
+    //   钉住没匹配  → 策略配错了
+    // 2026-12-21 09:51 那次全池 3012，两种死法叠在一起（8 个有额度的全 3012，
+    // 4 个没禁的全零额度），只一句「号池里没有可用于 GLM-5.4 的号」分不开。
+    let snap = store::list_accounts(paths).unwrap_or_default();
+    let n_all = snap.len();
+    let n_disabled = snap.iter().filter(|a| a.disabled).count();
+    let n_no_quota = snap.iter().filter(|a| !a.disabled && !gw.has_quota_for(&model, &a.id)).count();
 
     let mut cands = gw.sticky_order(gw.candidates(paths, &model));
+    // 给上面那句 give-up 用：这一轮之前池子里一共有几个可用号。
+    let cands_total = cands.len();
 
     if cands.is_empty() && mmode == MODEL_AUTO {
-        for alt in EXTERNAL_MODELS.iter().filter(|m| **m != model) {
+        for alt in known.iter().filter(|m| **m != model) {
             let c2 = gw.sticky_order(gw.candidates(paths, alt));
             if !c2.is_empty() {
                 crate::flowlog::log("relay", "model-fallback", &format!("{model} 全库无额度 → 回退到 {alt}"));
 
-                model = alt.to_string();
+                model = alt.clone();
                 cands = c2;
                 break;
             }
         }
     }
     if cands.is_empty() {
-
-        let at = now_ms();
-        crate::usage::append(&usage_path, &mk("", 502, "no-account", 0, false, at));
+        let why = empty_reason(&snap, &model, n_disabled, n_no_quota, &gw);
+        crate::usage::append(&usage_path, &mk("", 502, "no-account", 0, false, now_ms()));
+        crate::flowlog::log("relay", "no-account", &format!("{model} {why}（共 {n_all} 个号）"));
         return reply_json(
             slot.take().unwrap(),
             502,
             &json!({ "type": "error",
-                     "error": { "type": "overloaded_error",
-                                "message": format!("号池里没有可用于 {model} 的号") } }),
+                     "error": { "type": "overloaded_error", "message": why } }),
         );
     }
 
@@ -1856,7 +2164,7 @@ fn handle_external(
         // 万一上游又要求了（症状：401/3012 且日志里没有 no-param 记录），恢复下面这段即可：
         //   let (param, region) = gw.take_param()?; // 并在下面的链式 .set 里带上这两个头
         let sess = account_session(&c.id, &day_seed());
-        let out_body = match external_body(body, &c.mid, &model, &sess, paths) {
+        let out_body = match external_body(body, &c.mid, &model, &sess) {
             Ok(b) => b,
             Err((code, e)) => {
                 let ty = if code >= 500 {
@@ -1873,6 +2181,28 @@ fn handle_external(
             }
         };
 
+        // 粘性开：这个候选账号用自己的出口 IP（agent 按号建）；关：全请求共用 default_agent。
+        let agent = match &sticky {
+            Some(cfg) => match cfg.agent_proxy(&c.id) {
+                Some(px) => {
+                    // 冷隧道 15~70s：连接超时放大到 90s，读超时维持 600s（流式）
+                    ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(90))
+                        .timeout_read(Duration::from_secs(600))
+                        .proxy(px)
+                        .build()
+                }
+                // 基址拼出来的 URL 不合法：记一笔，这发按直连走，别把整个请求弄挂。
+                None => {
+                    crate::flowlog::log("relay", "sticky-bad", &format!("{} 的粘性 URL 解析失败，这发按直连走", c.name));
+                    ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(15))
+                        .timeout_read(Duration::from_secs(600))
+                        .build()
+                }
+            },
+            None => default_agent.take().unwrap(),
+        };
         let mut call = agent.request("POST", &target);
         for (k, v) in client_headers() {
             call = call.set(k, &v);
@@ -1920,12 +2250,46 @@ fn handle_external(
             continue;
         }
 
+        // HTTP 405 + code 3012「你的 Start Plan 因违规使用…已被停用」是**按号**的，
+        // 不是按池的：2026-12-18 实测 13 个号里 byxjsy / ddoggr 两个稳定 3012，
+        // 其余 11 个同一秒内同一 body 都回真 Message。可它不在 `SWITCH_STATUS` 里，
+        // 于是 sticky 一直选中 byxjsy，**每一发都在同一个号上 3012**，
+        // 客户端看到的是「405 / 3012」而不是下一个号的成功。
+        //
+        // 记一笔 `no_quota`（`PARK_TTL_MS` 的窗口），`candidates()` 就会把它跳过。
+        // 窗口过后自动再试 —— 3012 也可能只是上游那一侧的临时风控。
+        //
+        // 退避不用 `backoff_ms`（那是给「换号重试同一个请求」的 2s 起步）：
+        // 3012 是号本身的问题，多等没有意义，只要给上游喘口气即可。
+        if status == 405 {
+            gw.mark_model_park(&c.id, &model, PARK_TTL_MS);
+            // park 只挡 90 秒。连着 DISABLE_AFTER 发就落盘禁用，
+            // 免得 sticky 每隔 90 秒又选中它再撞一次。
+            let (streak, just) = gw.note_3012(paths, &c.id, &c.name, &model);
+            crate::flowlog::log(
+                "relay",
+                "switch",
+                &format!(
+                    "外部 {} HTTP 405 / 3012 → 停这个号（{}）换下一个{}（第 {streak} 发）",
+                    c.name,
+                    model,
+                    if just { "，已禁用" } else { "" }
+                ),
+            );
+            std::thread::sleep(Duration::from_millis(350));
+            continue;
+        }
+
         let stream = ctype.as_deref().unwrap_or("").to_ascii_lowercase().contains("event-stream");
         let mut up: Option<String> = None;
         let mut reader: Box<dyn std::io::Read + Send> = Box::new(reader);
+        // 探过的响应头一段。留在外面是为了下面日志里能写「上游回来了多少字节」——
+        // 以前写的是请求体长度，405/3012 和空信封在日志里分不出来。
+        let mut head: Vec<u8> = Vec::new();
+        // 上游响应的探测段长度（下面日志里用）。
+        let mut head_len = 0usize;
         if status == 200 {
             let ct_lower = ctype.as_deref().unwrap_or("").to_ascii_lowercase();
-            let mut head: Vec<u8> = Vec::new();
             let mut buf = vec![0u8; 2048];
             let mut ended = false;
             for _ in 0..6 {
@@ -1943,15 +2307,36 @@ fn handle_external(
                 && (ended || !ct_lower.contains("event-stream")
                     || txt.contains("\"error\"") || txt.contains("\"code\""))
             {
+                // 200 但不是 Message。两种形态：
+                //   `{"code":0,"msg":"","logid":…}`  上游按版本号静默丢弃（≤4.0.0 那一侧）
+                //   `{"code":1005,…}` / 别的 code    号/模型本身的问题
+                // 都换下一个号，而不是把信封原样回给客户端 —— 客户端那边只会得到
+                // 「body is JSON but not a Message / StreamNoEventsError」。
+                let code = peek_code(&head);
                 let short: String = String::from_utf8_lossy(&head).chars().take(200).collect();
+                let park = code == "0";
+                if park {
+                    // 空信封 = 这一发没走到模型。停这个号一个窗口，
+                    // 别让它一直占着 sticky。
+                    gw.mark_model_park(&c.id, &model, PARK_TTL_MS);
+                }
+                let code_shown = if code.is_empty() { "-" } else { code.as_str() };
+                let parked = if park { "，停这个号" } else { "" };
                 crate::flowlog::log("relay", "abnormal",
-                    &format!("外部 {} ctype={ct_lower} 响应不像模型流，换下一个：{short}", c.name));
-                last_abnormal = Some((status, ctype.clone(), head, reader));
+                    &format!("外部 {} ctype={ct_lower} code={code_shown} 响应不像模型流{parked}：{short}",
+                        c.name));
+                last_abnormal = Some((status, ctype.clone(), head.clone(), reader));
+                std::thread::sleep(Duration::from_millis(350));
                 continue;
             }
+            // `resp≥` 用探测段的长度：405/3012 是 197 字节、空信封 64 字节、
+            // 真 Message 上千 —— 以前这里写的是请求体长度，三种情况在日志里分不出来。
+            head_len = head.len();
             reader = Box::new(std::io::Cursor::new(head).chain(reader));
         }
         gw.set_sticky(&c.id);
+        // 走通了就把 3012 计数清零 —— 之前撞过但这次好的，不该累积到下一次。
+        gw.note_ok(&c.id);
         {
             let mut g = gw.inner.lock().unwrap();
             g.served += 1;
@@ -1964,13 +2349,17 @@ fn handle_external(
                 tries: tried,
             });
         }
+        // `resp≥` 记的是**上游回来的**探测段长度，不是我们发出去的请求体 ——
+        // 以前写成 `out_body.len()`，405/3012（197）和空信封（64）在日志里
+        // 都显示成同一个请求体长度，排查时看不出走没走到模型。
         crate::flowlog::log(
             "relay",
             "external-ok",
             &format!(
-                "{} HTTP {status} model={model} tries={tried} len={}",
+                "{} HTTP {status} model={model} tries={tried} req={} resp≥{}",
                 c.name,
-                out_body.len()
+                out_body.len(),
+                head_len,
             ),
         );
 
@@ -2053,12 +2442,38 @@ fn handle_external(
         return Ok(());
     }
     crate::usage::append(&usage_path, &mk(&last_acct, 502, "rejected", tried, false, last_at));
+    let note = if n_disabled > 0 {
+        format!("，其中 {n_disabled} 个已禁用（控制台手动启用）")
+    } else {
+        String::new()
+    };
+    // `tried` 之外还要说清**是哪几个号**：`MAX_TRIES` 只试前 4 个，光看
+    // 「试了 4 个都被拒」既不知道撞的是谁，也不知道剩下 8 个是没轮到还是也坏了。
+    // （2026-12-21 03:01 那两次 give-up 就是这样 —— 四个号名一行都没留下。）
+    let who: Vec<&str> = cands.iter().take(MAX_TRIES).map(|c| c.name.as_str()).collect();
+    crate::flowlog::log(
+        "relay",
+        "external-give-up",
+        &format!(
+            "外部 tried={} path={} 试过[{}] 池里共 {} 个{}{}",
+            tried,
+            path,
+            who.join(","),
+            cands_total,
+            if cands_total > MAX_TRIES {
+                format!("（只有前 {MAX_TRIES} 个进了这一轮）")
+            } else {
+                String::new()
+            },
+            note,
+        ),
+    );
     reply_json(
         slot.take().unwrap(),
         502,
         &json!({ "type": "error",
                  "error": { "type": "overloaded_error",
-                            "message": format!("试了 {tried} 个号都被拒") } }),
+                            "message": format!("试了 {tried} 个号都被拒{note}") } }),
     )
 }
 
@@ -2332,6 +2747,34 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
             crate::flowlog::log("relay", "proxy-set", &if url.is_empty() { "直连".into() } else { url });
             return reply_json(req, 200, &gw.console_status(&paths));
         }
+        // 粘性代理（Resin）：一账号一出口 IP。开 → 按 `{平台}.{账号id}` 走粘性；关 → 现状
+        "/proxy/sticky-proxy" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let on = v.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let password = v.get("password").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let platform = v.get("platform").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if let Err(e) = store::set_sticky_proxy(&paths, on, &url, &password, &platform) {
+                return reply_json(req, 400, &json!({ "error": e }));
+            }
+            let sticky = {
+                let st = store::load_settings(&paths);
+                crate::stickypx::Cfg::from_settings(&st)
+            };
+            {
+                let mut g = gw.inner.lock().unwrap();
+                g.sticky_px = sticky.clone();
+            }
+            crate::flowlog::log(
+                "relay",
+                "sticky-set",
+                &match &sticky {
+                    Some(c) => format!("开（{}，平台 {}）", c.base, c.platform),
+                    None => "关（回落直连 / relay_proxy）".into(),
+                },
+            );
+            return reply_json(req, 200, &gw.console_status(&paths));
+        }
         "/proxy/model-mode" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2374,8 +2817,12 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
 
         p if p == "/v1/models" || p == "/models" || p.starts_with("/v1/models/") || p.starts_with("/models/") => {
             let one = p.rsplit('/').next().unwrap_or("");
+            let known = external_models(&gw.inner.lock().unwrap());
             let want = if p.starts_with("/v1/models/") || p.starts_with("/models/") {
-                EXTERNAL_MODELS.iter().find(|m| m.eq_ignore_ascii_case(one)).copied()
+                known
+                    .iter()
+                    .find(|m| m.eq_ignore_ascii_case(one))
+                    .cloned()
             } else {
                 None
             };
@@ -2385,12 +2832,12 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
                     404,
                     &json!({ "type": "error",
                              "error": { "type": "not_found_error",
-                                        "message": format!("没有这个模型：{one}（可用：{}）", EXTERNAL_MODELS.join(", ")) } }),
+                                        "message": format!("没有这个模型：{one}（可用：{}）", known.join(", ")) } }),
                 );
             }
-            let list: Vec<&str> = match want {
+            let list: Vec<String> = match want {
                 Some(m) => vec![m],
-                None => EXTERNAL_MODELS.to_vec(),
+                None => known,
             };
             let data: Vec<Value> = list
                 .iter()
@@ -2404,8 +2851,8 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
                     "type": "list",
                     "data": data,
                     "has_more": false,
-                    "first_id": list.first().copied(),
-                    "last_id": list.last().copied(),
+                    "first_id": list.first(),
+                    "last_id": list.last(),
                 }),
             );
         }
@@ -2418,7 +2865,7 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
         }
         "/proxy/account/quota" => {
             let id = query_param(&url, "id").unwrap_or_default();
-            return match store::account_quota(&paths, &id) {
+            return match store::account_quota_sticky(&paths, &id, gw.sticky_url_for(&id).as_deref()) {
                 Ok(q) => reply_json(req, 200, &json!(q)),
                 Err(e) => reply_json(req, 400, &json!({ "error": e })),
             };
@@ -2439,6 +2886,29 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
             let r = { let _g = crate::store_guard(); store::rename_account(&paths, &id, &name) };
             return match r {
                 Ok(a) => { gw.sync_exe(); reply_json_masked(req, 200, &json!(a), from_loopback) }
+                Err(e) => reply_json(req, 400, &json!({ "error": e })),
+            };
+        }
+        "/proxy/account/disable" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                return reply_json(req, 400, &json!({ "error": "缺 id" }));
+            }
+            let disabled = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(true);
+            let reason = v.get("reason").and_then(|x| x.as_str()).map(String::from);
+            // 和 Tauri 命令 `set_account_disabled` 共用实现（含清运行态那一步）。
+            // 顺带把 `console_status` 一起回 —— 控制台点完既要知道改成了什么，
+            // 也要让渠道页那份 `S` 立刻跟上，不然「已禁用」的徽标要等下一轮刷新。
+            return match crate::disable_account(&paths, &id, disabled, reason.as_deref()) {
+                Ok(a) => {
+                    gw.sync_exe();
+                    let mut v = serde_json::to_value(&a).unwrap_or(json!({}));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("status".into(), json!(gw.console_status(&paths)));
+                    }
+                    reply_json_masked(req, 200, &v, from_loopback)
+                }
                 Err(e) => reply_json(req, 400, &json!({ "error": e })),
             };
         }
@@ -2478,7 +2948,8 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
             let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let mid = match store::account_mid(&paths, &id) { Ok(m) => m, Err(e) => return reply_json(req, 400, &json!({ "error": e })) };
             let acc = match store::load_account(&paths, &id) { Ok(a) => a, Err(e) => return reply_json(req, 400, &json!({ "error": e })) };
-            return match crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid)) {
+            let sticky = gw.sticky_for(&id);
+            return match crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid), sticky.as_ref()) {
                 Ok(plans) => reply_json(req, 200, &json!({ "plans": plans })),
                 Err(e) => reply_json(req, 400, &json!({ "error": e })),
             };
@@ -2488,14 +2959,15 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
             let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let mid = match store::account_mid(&paths, &id) { Ok(m) => m, Err(e) => return reply_json(req, 400, &json!({ "error": e })) };
             let acc = match store::load_account(&paths, &id) { Ok(a) => a, Err(e) => return reply_json(req, 400, &json!({ "error": e })) };
+            let sticky = gw.sticky_for(&id);
             let (activated, activation_error) = match crate::claim::telemetry_user_id(&paths.home, &acc.credentials) {
-                Some(uid) => match crate::claim::report_activation_events(&uid, &mid) {
+                Some(uid) => match crate::claim::report_activation_events(&uid, &mid, sticky.as_ref()) {
                     Ok(()) => (true, None),
                     Err(e) => (false, Some(e)),
                 },
                 None => (false, None),
             };
-            return match crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid)) {
+            return match crate::claim::preview_plans(&paths.home, &acc.credentials, acc.config.as_ref(), Some(mid), sticky.as_ref()) {
                 Ok(plans) => reply_json(req, 200, &json!({ "plans": plans, "activated": activated, "activationError": activation_error })),
                 Err(e) => reply_json(req, 400, &json!({ "error": e })),
             };
@@ -2766,4 +3238,306 @@ fn handle(mut req: tiny_http::Request, gw: &Gateway) -> Result<(), String> {
             .with_status_code(404),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 上游 Start Plan 按 `user-agent` / `x-zcode-app-version` 分流：
+    /// 2026-12-18 实测 ≤4.0.0 一律被静默丢弃（HTTP 200 + 64 字节空信封），
+    /// 4.2.0 才回真 Message。所以这两个头必须始终带着同一个版本号，
+    /// 且 user-agent 的 `ZCode/<ver>` 前缀不能被占位符替换漏掉。
+    #[test]
+    fn fingerprint_headers_carry_one_consistent_version() {
+        let h = headers_for("4.2.0", "Asia/Shanghai", "macos", "15.2", "mac", "devmid");
+        let get = |k: &str| {
+            h.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(get("x-zcode-app-version"), "4.2.0");
+        assert_eq!(
+            get("user-agent"),
+            "ZCode/4.2.0 ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
+        );
+        assert_eq!(get("x-device-mid"), "devmid");
+        assert_eq!(get("x-client-timezone"), "Asia/Shanghai");
+        assert_eq!(get("x-zcode-query-source"), "main_turn");
+
+        // 没有任何占位符漏替换。按占位符**名字**查而不是查 `@`：
+        // `x-title` 的真值就带一个 `@`（`Z Code@electron`）。
+        for ph in [
+            "@UA@",
+            "@VER@",
+            "@CLIENT_TZ@",
+            "@OS_CATEGORY@",
+            "@OS_VERSION@",
+            "@PLATFORM@",
+            "@DEV@",
+        ] {
+            for (k, v) in &h {
+                assert!(!v.contains(ph), "header {k} 还有 {ph}：{v}");
+            }
+        }
+    }
+
+    /// 19 个头的下限。少一个都可能是 3012 的来由（`x-zcode-query-source`、
+    /// `x-device-mid` 就是 2026-12-18 补上的两个）。
+    #[test]
+    fn fingerprint_header_count() {
+        let h = headers_for("4.2.0", "UTC", "linux", "6", "linux", "d");
+        assert_eq!(h.len(), 19);
+    }
+
+    /// `no_quota` 存的是**绝对到期时刻**。以前读它的地方写的是
+    /// `now - t < TTL`（当成「记了一笔的时间」），于是 `PARK_TTL_MS = 90s`
+    /// 被读成 5 分钟窗口，而且**粘性的那个号永远不被踢出去** ——
+    /// 坏号一直占着 sticky，每一发都 3012。这条钉住语义。
+    #[test]
+    fn park_is_an_absolute_expiry_not_a_recorded_time() {
+        let gw = Gateway::new();
+        let id = "acct-1";
+
+        // park 90s
+        gw.mark_model_park(id, "GLM-5.3-Flash", 90_000);
+        let g = gw.inner.lock().unwrap();
+        let t = g.no_quota[&(id.to_string(), model_key("GLM-5.3-Flash"))];
+        let now = now_ms();
+        // 存在过去 → 已经过期
+        assert!(t > now, "park 后到期时刻应在未来：{t} vs {now}");
+        // 按老读法 `now - t < TTL` 算，`t` 在未来 → `saturating_sub` 得 0 → 恒「未过期」，
+        // 于是一次 park 就永久停号。按新读法 `t > now` 才是真的 90 秒窗口。
+        assert!(now.saturating_sub(t) == 0, "老读法会把未来的时刻读成「刚记的」");
+        drop(g);
+
+        // park 0 的号（新号，没被上面那笔压住）→ 立刻过期。
+        // 注意 `cur.max(now + ms)`：同一个号重复 park 只会**延长**不会缩短，
+        // 这是有意的 —— 免得一次 0 秒的 park 把前面 90 秒的窗口冲掉。
+        gw.mark_model_park("acct-0", "GLM-5.3-Flash", 0);
+        let g = gw.inner.lock().unwrap();
+        let t = g.no_quota[&("acct-0".to_string(), model_key("GLM-5.3-Flash"))];
+        assert!(t <= now_ms(), "park 0 应立即过期：{t}");
+    }
+
+    /// park 的 key 是 (号, model_key)，**按号按模型**，不是整号。
+    /// 同一个号换个模型不该被一起停掉。
+    #[test]
+    fn park_is_per_account_per_model() {
+        let gw = Gateway::new();
+        gw.mark_model_park("a1", "GLM-5.3-Flash", 90_000);
+        let g = gw.inner.lock().unwrap();
+        assert_eq!(g.no_quota.len(), 1);
+        assert!(g.no_quota.contains_key(&("a1".to_string(), model_key("GLM-5.3-Flash"))));
+        assert!(
+            !g.no_quota.contains_key(&("a1".to_string(), model_key("GLM-5.3"))),
+            "别的模型不该被停"
+        );
+        assert!(
+            !g.no_quota.contains_key(&("a2".to_string(), model_key("GLM-5.3-Flash"))),
+            "别的号不该被停"
+        );
+    }
+
+    /// `/v1/models` 报的名字必须来自**额度里实际报出来的**，不是写死的常量。
+    ///
+    /// 上游把 5.3 换成 5.4 之后，`EXTERNAL_MODELS` 还留着 `GLM-5.3`，于是接口报
+    /// 一个叫 `GLM-5.3` 的模型 —— 而 `model_eq` 用 contains，`glm53flash` 包含
+    /// `glm53`，所以它被悄悄路由到了 Flash（`up=glm-5.3-flash`）。
+    /// 客户端看到「有 GLM-5.3」，实际永远拿不到 5.4。
+    #[test]
+    fn external_models_comes_from_quota_not_the_const() {
+        use crate::quota::QuotaOverview;
+
+        let item = |name: &str, rem: f64| {
+            json!({
+                "name": name, "total": rem, "used": 0.0, "remaining": rem,
+                "percent_used": 0.0, "unit": "token",
+                "period_end": "2026-12-18 23:59",
+            })
+        };
+        let ov: QuotaOverview = serde_json::from_value(json!({
+            "is_empty": false,
+            "refreshed_at": 0,
+            "source": "test",
+            "items": [item("GLM-5.4", 3000000.0), item("GLM-5.3-Flash", 5000000.0)],
+            "plans": [{ "expire": "2026-12-18 23:59",
+                        "items": [item("GLM-5.4", 3000000.0), item("GLM-5.3-Flash", 5000000.0)] }],
+        }))
+        .unwrap();
+
+        let mut q: HashMap<String, (u64, QuotaOverview)> = HashMap::new();
+        q.insert("acct-1".to_string(), (now_ms(), ov));
+
+        let got = external_models(&{ let mut i = Inner::default(); i.quota = q; i });
+        assert_eq!(got, vec!["GLM-5.3-Flash".to_string(), "GLM-5.4".to_string()]);
+
+        // 额度没探到时才退回兜底常量
+        let empty: HashMap<String, (u64, QuotaOverview)> = HashMap::new();
+        let fb = external_models(&{ let mut i = Inner::default(); i.quota = empty; i });
+        assert_eq!(fb, EXTERNAL_MODELS_FALLBACK.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        // 兜底名单本身不该再留一个上游已经没有的名字
+        for m in EXTERNAL_MODELS_FALLBACK {
+            assert!(m.contains("GLM-"), "{m}");
+        }
+    }
+
+    /// 空队列时那句话必须能**分诊**。2026-12-21 全池 3012 那天，8 个有额度的号
+    /// 全被禁、4 个没禁的全零额度，两句叠一起 —— 只说「没有可用的号」看不出该
+    /// 去控制台启用还是该等额度刷新。
+    #[test]
+    fn empty_reason_names_the_cause() {
+        use crate::quota::QuotaOverview;
+
+        let acct = |id: &str, disabled: bool| store::Account {
+            id: id.into(),
+            name: id.into(),
+            created_at: "1999-01-01 00:00".into(),
+            updated_at: "1999-01-01 00:00".into(),
+            hash: "h".into(),
+            credentials: json!({}),
+            config: None,
+            virtual_device_mid: None,
+            virtual_arms_uid: None,
+            disabled,
+        };
+
+        let item = json!({ "name": "GLM-5.4", "total": 3000000.0, "used": 0.0,
+                           "remaining": 3000000.0, "percent_used": 0.0, "unit": "token",
+                           "period_end": "2026-12-21 23:59" });
+        let ov: QuotaOverview = serde_json::from_value(json!({
+            "is_empty": false, "refreshed_at": 0, "source": "test", "items": [item],
+            "plans": [{ "expire": "2026-12-21 23:59", "items": [item] }],
+        }))
+        .unwrap();
+
+        let gw = Gateway::new();
+        {
+            let mut g = gw.inner.lock().unwrap();
+            // 只有 a1 探到了额度；a2 / a3 没探到
+            g.quota.insert("a1".into(), (now_ms(), ov));
+        }
+
+        // 全禁 + 其余没额度 —— 就是那天真实的样子
+        let all = vec![acct("a1", true), acct("a2", true), acct("a3", false)];
+        let why = empty_reason(&all, "GLM-5.4", 2, 1, &gw);
+        assert!(why.contains("2 个已禁用"), "{why}");
+        assert!(why.contains("1 个没有 GLM-5.4 的额度"), "{why}");
+
+        // 三个全禁
+        let all3 = vec![acct("a1", true), acct("a2", true), acct("a3", true)];
+        let why = empty_reason(&all3, "GLM-5.4", 3, 0, &gw);
+        assert!(why.contains("3 个全被禁用"), "{why}");
+
+        // 一个都没探到额度，也没禁 → 不该说「被禁用」
+        let why = empty_reason(&[acct("b1", false), acct("b2", false)], "GLM-5.4", 0, 2, &gw);
+        assert!(why.contains("没有 GLM-5.4 的额度"), "{why}");
+        assert!(!why.contains("禁用"), "{why}");
+
+        // 有额度没禁却被 park / 冷却挡住
+        let why = empty_reason(&[acct("a1", false)], "GLM-5.4", 0, 0, &gw);
+        assert!(why.contains("临时停了"), "{why}");
+
+        // 钉住的号没额度 → 说是钉错了，不是「都停了」
+        {
+            let mut g = gw.inner.lock().unwrap();
+            g.policy = POLICY_PINNED.to_string();
+            g.pinned = Some("zzz".into());
+        }
+        let why = empty_reason(&[acct("a1", false)], "GLM-5.4", 0, 0, &gw);
+        assert!(why.contains("钉在 zzz"), "{why}");
+
+        // 池子空
+        assert!(empty_reason(&[], "GLM-5.4", 0, 0, &gw).contains("号池是空的"));
+    }
+
+    /// 禁用的号必须从 `candidates()` 里消失 —— 这是 3012 自动禁用真正生效的地方。
+    /// 光看 `Account.disabled` 落盘了不算，得候选队列真的跳过它。
+    ///
+    /// 顺带钉住「全禁了就放宽」：池子里 12 个号都禁完还返回空队列的话，
+    /// 每个请求直接 502，用户从外面看不出池子和坏号的区别。
+    #[test]
+    fn disabled_accounts_drop_out_of_candidates() {
+        use crate::quota::QuotaOverview;
+        use std::fs;
+
+        let dir = std::path::Path::new("/tmp/zpool-cand-test");
+        let _ = fs::remove_dir_all(dir);
+        let paths = Paths { home: dir.to_path_buf() };
+
+        let item = json!({
+            "name": "GLM-5.4", "total": 3000000.0, "used": 0.0, "remaining": 3000000.0,
+            "percent_used": 0.0, "unit": "token", "period_end": "2026-12-20 23:59",
+        });
+        let ov: QuotaOverview = serde_json::from_value(json!({
+            "is_empty": false, "refreshed_at": 0, "source": "test",
+            "items": [item],
+            "plans": [{ "expire": "2026-12-20 23:59", "items": [item] }],
+        }))
+        .unwrap();
+
+        let ids = ["aa1", "bb2", "cc3"];
+        let mut q: HashMap<String, (u64, QuotaOverview)> = HashMap::new();
+        for id in ids {
+            let acc = store::Account {
+                id: id.to_string(),
+                name: id.to_string(),
+                created_at: "1999-01-01 00:00".into(),
+                updated_at: "1999-01-01 00:00".into(),
+                hash: "h".into(),
+                // 明文 access_token（>20 字符即可被 `candidate_tokens` 认下）
+                credentials: json!({"oauth:zai:access_token": format!("tok-{id}-0123456789abcdef")}),
+                config: None,
+                virtual_device_mid: None,
+                virtual_arms_uid: None,
+                disabled: false,
+            };
+            store::save_account(&paths, &acc).unwrap();
+            q.insert(id.to_string(), (now_ms(), ov.clone()));
+        }
+
+        let gw = Gateway::new();
+        {
+            let mut g = gw.inner.lock().unwrap();
+            g.quota = q;
+        }
+
+        let names = |g: &Gateway| -> Vec<String> {
+            let mut v: Vec<String> = g.candidates(&paths, "GLM-5.4").into_iter().map(|c| c.name).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&gw), vec!["aa1", "bb2", "cc3"]);
+
+        // 禁掉中间那个
+        store::set_account_disabled(&paths, "bb2", true, None).unwrap();
+        assert_eq!(names(&gw), vec!["aa1", "cc3"], "禁用的号不该再进候选");
+
+        // 全禁 → 放宽，三个都回来
+        store::set_account_disabled(&paths, "aa1", true, None).unwrap();
+        store::set_account_disabled(&paths, "cc3", true, None).unwrap();
+        assert_eq!(names(&gw), vec!["aa1", "bb2", "cc3"], "全禁时不该空队列");
+
+        // 启用一个 → 收紧回「只有它」
+        store::set_account_disabled(&paths, "bb2", false, None).unwrap();
+        assert_eq!(names(&gw), vec!["bb2"], "启用回来，另外两个仍然禁着");
+
+        // 三个都启 → 全回来
+        store::set_account_disabled(&paths, "aa1", false, None).unwrap();
+        store::set_account_disabled(&paths, "cc3", false, None).unwrap();
+        assert_eq!(names(&gw), vec!["aa1", "bb2", "cc3"]);
+    }
+
+    /// `model_key` 抹掉 `-`/`_`/空格和 `glm` 前缀，所以 `GLM-5.3-Flash` 与
+    /// `glm5.3flash` 必须是同一个 key —— 否则客户端传别名就绕过了 park。
+    #[test]
+    fn model_key_normalizes_aliases() {
+        assert_eq!(model_key("GLM-5.3-Flash"), model_key("glm5.3flash"));
+        assert_eq!(model_key("GLM-5.3-Flash"), model_key(" glm-5.3_flash "));
+        assert_ne!(model_key("GLM-5.3-Flash"), model_key("GLM-5.3"));
+        assert_eq!(model_key("GLM-5.3-Flash"), "5.3flash");
+    }
 }

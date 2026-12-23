@@ -126,6 +126,13 @@ const ZH: &[(&str, &str)] = &[
     ("tray.unsaved", "未保存的登录"),
     ("tray.logged_out", "未登录"),
     ("title.login", "登录 ZCode 账号"),
+    ("login.loading.title", "正在为该账号建立专属网络通道…"),
+    ("login.loading.ready", "通道已打通，正在进入授权页…"),
+    ("login.loading.hint", "首次需要 15~60 秒，期间请不要关闭窗口"),
+    ("login.loading.waited", "已等待 {s} 秒"),
+    ("login.error.title", "专属网络通道没打通"),
+    ("login.error.hint", "多半是粘性代理（Resin）暂时没响应，可以直接重试；反复失败请检查设置里的粘性代理。"),
+    ("login.error.retry", "重试"),
     ("title.captcha", "安全验证"),
     ("title.mint", "取码"),
     ("title.settings", "Z·POOL 设置"),
@@ -186,6 +193,8 @@ const ZH: &[(&str, &str)] = &[
     ("err.proxy.bad_host", "代理主机格式不正确"),
     ("err.proxy.port_nan", "端口“{port}”不是数字"),
     ("err.proxy.port_range", "端口 {port} 超出范围（1-65535）"),
+    ("err.sticky.incomplete", "粘性代理至少要填基址（如 socks5://ddns:2260）和平台名"),
+    ("err.sticky.base_has_creds", "基址只填 scheme://主机:端口，凭据由本工具按账号自动拼，不要自己写"),
     ("err.http.read", "读取响应失败：{e}"),
     ("err.token.biz401", "Token 已过期或无效（业务码 401）"),
     ("err.quota.rate_limited", "服务端限流，正在重试..."),
@@ -300,6 +309,13 @@ const EN: &[(&str, &str)] = &[
     ("tray.unsaved", "Unsaved login"),
     ("tray.logged_out", "Not logged in"),
     ("title.login", "Sign in to ZCode"),
+    ("login.loading.title", "Setting up a dedicated network tunnel for this account…"),
+    ("login.loading.ready", "Tunnel ready — opening the authorize page…"),
+    ("login.loading.hint", "The first time takes 15–60s. Please keep this window open."),
+    ("login.loading.waited", "Waiting {s}s"),
+    ("login.error.title", "Couldn't establish the network tunnel"),
+    ("login.error.hint", "Most likely the sticky proxy (Resin) isn't responding right now. You can retry; if it keeps failing, check the sticky proxy settings."),
+    ("login.error.retry", "Retry"),
     ("title.captcha", "Security verification"),
     ("title.mint", "Captcha"),
     ("title.settings", "Z·POOL Settings"),
@@ -360,6 +376,8 @@ const EN: &[(&str, &str)] = &[
     ("err.proxy.bad_host", "Malformed proxy host"),
     ("err.proxy.port_nan", "Port \"{port}\" is not a number"),
     ("err.proxy.port_range", "Port {port} out of range (1-65535)"),
+    ("err.sticky.incomplete", "Sticky proxy needs at least a base URL (e.g. socks5://ddns:2260) and a platform name"),
+    ("err.sticky.base_has_creds", "Base URL must be scheme://host:port only — credentials are attached per account automatically"),
     ("err.http.read", "Failed to read response: {e}"),
     ("err.token.biz401", "Token expired or invalid (business code 401)"),
     ("err.quota.rate_limited", "Server rate limit, retrying..."),
@@ -449,4 +467,44 @@ pub fn code_of(err: &str) -> Option<&str> {
         && !code.contains(' ')
         && code.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
         .then_some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn keys<'a>(t: &'a [(&'a str, &'a str)]) -> BTreeSet<&'a str> {
+        t.iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Rust 侧词条与前端同一条硬规则：zh/en 的 key 必须一一对应，且表内无重复。
+    #[test]
+    fn zh_en_tables_have_identical_keys() {
+        assert_eq!(ZH.len(), EN.len(), "zh/en 词条数不一致");
+        assert_eq!(keys(ZH), keys(EN), "zh/en key 集合不一致");
+        assert_eq!(keys(ZH).len(), ZH.len(), "zh 表内有重复 key");
+        assert_eq!(keys(EN).len(), EN.len(), "en 表内有重复 key");
+    }
+
+    /// 加载页 / 错误页用到的 key 两种语言都要有，且占位符一致。
+    #[test]
+    fn login_page_keys_exist_in_both_languages() {
+        for k in [
+            "login.loading.title",
+            "login.loading.ready",
+            "login.loading.hint",
+            "login.loading.waited",
+            "login.error.title",
+            "login.error.hint",
+            "login.error.retry",
+        ] {
+            let zh = tr_lang(Lang::Zh, k);
+            let en = tr_lang(Lang::En, k);
+            assert!(!zh.is_empty() && !zh.contains(k), "zh 缺 key {k}: {zh}");
+            assert!(!en.is_empty() && !en.contains(k), "en 缺 key {k}: {en}");
+        }
+        assert!(tr_lang(Lang::Zh, "login.loading.waited").contains("{s}"));
+        assert!(tr_lang(Lang::En, "login.loading.waited").contains("{s}"));
+    }
 }
